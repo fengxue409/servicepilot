@@ -1414,6 +1414,10 @@ async function init() {
   }
   applyTheme(state.settings.theme);
   await refresh();
+  // 侧栏左下角版本号（后端返回，与 Cargo.toml 同源）
+  invoke("app_version")
+    .then((v) => (ui.sideFoot.textContent = `ServicePilot v${v}`))
+    .catch(() => {});
   // 默认显示首页：有项目则打开第一个项目的首页，否则回退服务视图
   if (state.projects.length > 0) {
     selectProject(state.projects[0].id);

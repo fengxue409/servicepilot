@@ -810,7 +810,8 @@ fn main() {
             vcs_commit,
             get_settings,
             set_settings,
-            ui_heartbeat
+            ui_heartbeat,
+            app_version
         ])
         .build(tauri::generate_context!())
         .expect("ServicePilot 管理台运行失败")
@@ -863,6 +864,12 @@ fn show_main(app: &tauri::AppHandle) {
 #[tauri::command]
 fn ui_heartbeat(state: tauri::State<AppState>) {
     state.ui_alive.beat();
+}
+
+/// 应用版本号（来自 Cargo.toml，侧栏左下角展示）
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 /// 系统托盘：左键显示主窗口，右键菜单（打开主界面 / 退出应用）
