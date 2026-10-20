@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod settings;
+mod webview_watchdog;
 mod window_state;
 
 use servicepilot::manager::{Manager, RunState, ServiceKey};
@@ -30,6 +31,8 @@ struct AppState {
     /// 退出保护 Job 句柄（0 = 未武装）。kill-on-close：GUI 进程死亡即整树终止全部服务。
     exit_job: AtomicIsize,
     data_dir: PathBuf,
+    /// 前端心跳（渲染进程挂死自愈看门狗的数据源）
+    ui_alive: Arc<webview_watchdog::UiAlive>,
 }
 
 #[derive(Serialize)]
@@ -736,7 +739,8 @@ fn main() {
         manager: Arc::new(Mutex::new(manager)),
         settings: Arc::new(Mutex::new(cfg)),
         exit_job: AtomicIsize::new(exit_job),
-        data_dir,
+        data_dir: data_dir.clone(),
+        ui_alive: Arc::new(webview_watchdog::UiAlive::new()),
     };
     tauri::Builder::default()
         .manage(app_state)
@@ -746,6 +750,13 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 window_state::restore(&w, &app.state::<AppState>().data_dir);
             }
+            // WebView2 渲染进程挂死看门狗：窗口可见但心跳长时间缺失时自动重载主视图，
+            // 消除「长时间运行后界面黑屏只能重启」的问题（详见 webview_watchdog 模块注释）
+            let ui_alive = app.state::<AppState>().ui_alive.clone();
+            let data_dir = app.state::<AppState>().data_dir.clone();
+            let watchdog = Arc::new(webview_watchdog::Watchdog::new(ui_alive, data_dir));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || watchdog.run(handle));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -798,7 +809,8 @@ fn main() {
             vcs_status,
             vcs_commit,
             get_settings,
-            set_settings
+            set_settings,
+            ui_heartbeat
         ])
         .build(tauri::generate_context!())
         .expect("ServicePilot 管理台运行失败")
@@ -845,6 +857,12 @@ fn show_main(app: &tauri::AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+/// 前端存活心跳：页面可见时由 app.js 定时调用；看门狗据此判定渲染进程是否挂死
+#[tauri::command]
+fn ui_heartbeat(state: tauri::State<AppState>) {
+    state.ui_alive.beat();
 }
 
 /// 系统托盘：左键显示主窗口，右键菜单（打开主界面 / 退出应用）

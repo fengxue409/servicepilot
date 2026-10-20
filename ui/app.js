@@ -1422,5 +1422,26 @@ async function init() {
   }
   setInterval(refresh, 1200);
   setInterval(pollLog, 500);
+  setupWebViewWatchdog();
+}
+
+// ---------------- WebView2 挂死自愈 ----------------
+// 页面可见时定时向 Rust 侧发心跳；窗口可见但心跳长时间缺失 ⇒ 后端判定渲染进程挂死
+// 并自动重载主视图（详见 src-tauri/src/webview_watchdog.rs）。隐藏/最小化时渲染器
+// 被 WebView2 挂起、心跳停止是预期行为，因此仅以 document.visibilityState 为准发送。
+function setupWebViewWatchdog() {
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      invoke("ui_heartbeat").catch(() => {});
+    }
+  }, 3000);
+  // 从托盘/最小化回到前台时立即刷一轮数据：既消除恢复瞬间的陈旧内容，
+  // 也让心跳第一时间恢复（缩短看门狗观察窗口）
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      refresh();
+      pollLog();
+    }
+  });
 }
 init();
