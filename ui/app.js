@@ -58,12 +58,9 @@ function stateText(row) {
   return "已停止";
 }
 
-function lineClass(line) {
-  if (/ERROR|Exception|失败|panic/i.test(line)) return "log-line err";
-  if (/WARN|警告/i.test(line)) return "log-line warn";
-  if (/Started|编译|App running|DONE|success/i.test(line)) return "log-line ok";
-  return "log-line";
-}
+// 日志级别判定移至 log-level.js（spLineClass，纯函数可 node 单测）；
+// 此处仅保留调用点别名
+const lineClass = (line) => spLineClass(line);
 
 // ---------------- 设置与主题 ----------------
 function applyTheme(theme) {
