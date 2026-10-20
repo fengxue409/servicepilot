@@ -1,0 +1,175 @@
+{
+  "projects": [
+    {
+      "id": "src",
+      "name": "源项目",
+      "remark": "",
+      "services": [
+        {
+          "id": "db",
+          "name": "数据库",
+          "command": "node server.js",
+          "workdir": "",
+          "env": {},
+          "port": 18321,
+          "depends_on": [],
+          "order": 1,
+          "wait_secs": null
+        },
+        {
+          "id": "app",
+          "name": "应用",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        },
+        {
+          "id": "app-copy",
+          "name": "应用 副本",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        },
+        {
+          "id": "app-copy2",
+          "name": "应用 副本",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        }
+      ]
+    },
+    {
+      "id": "src-copy",
+      "name": "源项目 副本",
+      "remark": "",
+      "services": [
+        {
+          "id": "db",
+          "name": "数据库",
+          "command": "node server.js",
+          "workdir": "",
+          "env": {},
+          "port": 18321,
+          "depends_on": [],
+          "order": 1,
+          "wait_secs": null
+        },
+        {
+          "id": "app",
+          "name": "应用",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        },
+        {
+          "id": "app-copy",
+          "name": "应用 副本",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        },
+        {
+          "id": "app-copy2",
+          "name": "应用 副本",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        }
+      ]
+    },
+    {
+      "id": "srccopy",
+      "name": "源项目 副本",
+      "remark": "",
+      "services": [
+        {
+          "id": "db",
+          "name": "数据库",
+          "command": "node server.js",
+          "workdir": "",
+          "env": {},
+          "port": 18321,
+          "depends_on": [],
+          "order": 1,
+          "wait_secs": null
+        },
+        {
+          "id": "app",
+          "name": "应用",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        },
+        {
+          "id": "app-copy",
+          "name": "应用 副本",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        },
+        {
+          "id": "app-copy2",
+          "name": "应用 副本",
+          "command": "node tick.js",
+          "workdir": "",
+          "env": {},
+          "port": null,
+          "depends_on": [
+            "db"
+          ],
+          "order": 0,
+          "wait_secs": null
+        }
+      ]
+    }
+  ]
+}

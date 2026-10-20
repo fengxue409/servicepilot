@@ -1,0 +1,8 @@
+0000000  \r   4   5   %       m   o   d   u   l   e   s  \r   8   9   %
+0000020       m   o   d   u   l   e       a   s   s   e   t   s       p
+0000040   r   o   c   e   s   s   i   n   g  \n   I   N   F   O        
+0000060   b   u   i   l   d       f   i   n   i   s   h   e   d   ,    
+0000100   c   o   p   y       a   s   s   e   t   s   .   .   .  \n  \r
+0000120   9   2   %       e   m   i   t  \r   1   0   0   %       d   o
+0000140   n   e
+0000142

@@ -1,0 +1,1426 @@
+/* ServicePilot 管理台前端逻辑：Tauri IPC 调用 + 渲染 */
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const $ = (id) => document.getElementById(id);
+const LOG_MAX_NODES = 4000;
+
+const ui = {
+  tree: $("svc-tree"),
+  topbar: $("topbar"),
+  logCard: document.querySelector(".log-card"),
+  ph: $("project-home"),
+  logBody: $("log-body"),
+  logPath: $("log-path"),
+  autoscroll: $("autoscroll"),
+  toast: $("toast"),
+  sideFoot: $("side-foot"),
+};
+
+const state = {
+  projects: [],        // 项目列表（含暂无服务的）
+  rows: [],            // 服务行
+  selected: null,      // "proj/svc"
+  view: "service",     // service=服务日志视图 | project=项目首页
+  projectHome: null,   // 首页当前项目 id
+  phInfo: null,        // 首页当前项目的绑定信息（workdir/vcs）
+  phSel: new Set(),    // 首页待提交变更勾选的路径
+  logOffset: 0,
+  treeSig: null,          // 侧栏树数据签名（未变化则跳过重建，防悬停闪烁）
+  actionLock: false,
+  settings: null,      // 后端 settings.json（auto_start/notify/close_to_tray/theme）
+  phLogSt: new Map(),  // 项目首页每服务日志状态：key -> {count, lastWasProgress, offset}
+};
+const prevStateMap = new Map(); // key -> "running"|"exited"|"stopped"，用于状态变化通知
+const PH_LOG_MAX = 400;         // 首页每服务日志卡片的最大节点数
+// 主日志面板的折叠渲染状态（与 state.logLineCount 等价，抽出来供通用函数复用）
+const mainLogSt = { count: 0, lastWasProgress: false };
+
+// ---------------- 工具 ----------------
+function fmtUptime(secs) {
+  const s = Math.max(0, secs);
+  if (s >= 86400) return `${Math.floor(s / 86400)}d ${String(Math.floor(s % 86400 / 3600)).padStart(2, "0")}:${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  if (s >= 3600) return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+let toastTimer = null;
+function toast(text, isErr) {
+  ui.toast.textContent = text;
+  ui.toast.className = "toast " + (isErr ? "err" : "ok");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ui.toast.classList.add("hidden"), 3800);
+}
+
+function stateText(row) {
+  if (row.state === "running") return "运行中";
+  if (row.state === "exited") return `已退出${row.exit_code != null ? `(${row.exit_code})` : ""}`;
+  return "已停止";
+}
+
+function lineClass(line) {
+  if (/ERROR|Exception|失败|panic/i.test(line)) return "log-line err";
+  if (/WARN|警告/i.test(line)) return "log-line warn";
+  if (/Started|编译|App running|DONE|success/i.test(line)) return "log-line ok";
+  return "log-line";
+}
+
+// ---------------- 设置与主题 ----------------
+function applyTheme(theme) {
+  const t = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem("sp-theme", t); } catch (_) {}
+}
+
+function renderSettings() {
+  const s = state.settings;
+  if (!s) return;
+  $("set-autostart").checked = !!s.auto_start;
+  $("set-notify").checked = !!s.notify;
+  $("set-killonexit").checked = !!s.kill_on_exit;
+  $("set-tray").checked = !!s.close_to_tray;
+  document.querySelectorAll("#theme-seg button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.t === s.theme);
+  });
+}
+
+async function saveSettings(patch) {
+  const merged = { ...state.settings, ...patch };
+  try {
+    state.settings = await invoke("set_settings", { new: merged });
+    applyTheme(state.settings.theme);
+    renderSettings();
+    return true;
+  } catch (e) {
+    toast("保存设置失败: " + e, true);
+    renderSettings(); // 失败回显为后端当前值
+    return false;
+  }
+}
+
+$("btn-settings").addEventListener("click", () => {
+  renderSettings();
+  openModal("modal-settings");
+});
+$("set-autostart").addEventListener("change", (e) => saveSettings({ auto_start: e.target.checked }));
+$("set-notify").addEventListener("change", (e) => saveSettings({ notify: e.target.checked }));
+$("set-killonexit").addEventListener("change", async (e) => {
+  const ok = await saveSettings({ kill_on_exit: e.target.checked });
+  if (ok) {
+    toast(
+      e.target.checked
+        ? "已开启：退出应用时将自动停止全部运行中的服务（对当前已运行的服务立即生效）"
+        : "已关闭：正常退出不再停止服务；完全解除退出保护需重启应用",
+      false,
+    );
+  }
+});
+$("set-tray").addEventListener("change", (e) => saveSettings({ close_to_tray: e.target.checked }));
+document.querySelectorAll("#theme-seg button").forEach((b) => {
+  b.addEventListener("click", () => saveSettings({ theme: b.dataset.t }));
+});
+
+// ---------------- 渲染：侧栏 ----------------
+// 树签名：只有数据真正变化才重建 DOM。轮询每 1.2s 全量重建会让悬停中的
+// 按钮反复触发 visibility/opacity 淡入过渡 ⇒ 图标闪烁（排除 uptime 等纯时钟字段）。
+function treeSignature() {
+  return JSON.stringify({
+    sel: state.selected,
+    view: state.view,
+    ph: state.projectHome,
+    projects: state.projects.map((p) => [p.id, p.name, p.workdir || ""]),
+    rows: state.rows.map((r) => [r.proj_id, r.id, r.state, r.exit_code == null ? "" : r.exit_code]),
+  });
+}
+
+function renderTree() {
+  const sig = treeSignature();
+  if (sig === state.treeSig) return;
+  state.treeSig = sig;
+  ui.tree.innerHTML = "";
+  if (state.projects.length === 0) {
+    const d = document.createElement("div");
+    d.className = "empty-hint";
+    d.innerHTML = "还没有项目<br>点上方「＋ 项目」创建";
+    ui.tree.appendChild(d);
+    return;
+  }
+  for (const p of state.projects) {
+    const items = state.rows.filter((r) => r.proj_id === p.id);
+    const group = document.createElement("div");
+    group.className = "proj-group";
+    const head = document.createElement("div");
+    head.className = "proj-head";
+    head.innerHTML = `
+      <span class="p-name"></span><span class="p-id"></span>
+      <span class="p-ws" title="" ${p.workdir ? "" : "hidden"}></span>
+      <span class="p-actions">
+        <button class="p-btn" data-act="start" title="一键启动全部服务（按依赖顺序）">▶</button>
+        <button class="p-btn" data-act="stop" title="一键停止全部服务（按依赖逆序）">■</button>
+        <button class="p-btn" data-act="clone" title="克隆项目（含全部服务）">⧉</button>
+        <button class="p-btn" data-act="edit" title="编辑项目（名称/备注/工作空间）">✎</button>
+      </span>`;
+    head.querySelector(".p-name").textContent = p.name;
+    head.querySelector(".p-id").textContent = `(${p.id})`;
+    if (p.workdir) {
+      // 与表单一致的工作空间展示：⎇ + 目录名，悬停看完整路径
+      const base = p.workdir.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+      const wsEl = head.querySelector(".p-ws");
+      wsEl.textContent = `⎇ ${base}`;
+      wsEl.title = `工作空间: ${p.workdir}`;
+    }
+    // 选中态：项目首页打开时高亮项目行
+    head.classList.toggle("active", state.view === "project" && state.projectHome === p.id);
+    // 拖动排序（HTML5 DnD，委托在 #svc-tree 上）
+    head.draggable = true;
+    head.dataset.proj = p.id;
+    // 点击项目名（非按钮区）→ 打开项目首页
+    head.addEventListener("click", (e) => {
+      if (e.target.closest(".p-btn")) return;
+      selectProject(p.id);
+    });
+    // 右键菜单与悬停按钮共用同一组动作（projMenuAct 分发）
+    head.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openProjMenu(e, p.id);
+    });
+    for (const act of ["start", "stop", "clone", "edit"]) {
+      head.querySelector(`[data-act="${act}"]`).addEventListener("click", (e) => {
+        e.stopPropagation();
+        projMenuAct(act, p.id);
+      });
+    }
+    group.appendChild(head);
+    if (items.length === 0) {
+      const hint = document.createElement("div");
+      hint.className = "empty-hint";
+      hint.style.padding = "4px 10px 8px";
+      hint.style.textAlign = "left";
+      hint.textContent = "（暂无服务，点上方「＋ 服务」添加）";
+      group.appendChild(hint);
+    }
+    for (const r of items) {
+      const key = `${r.proj_id}/${r.id}`;
+      const row = document.createElement("div");
+      row.className = "svc-row" + (state.selected === key ? " active" : "");
+      const stTxt = stateText(r);
+      const stateCls = r.state === "running" ? "running" : r.state === "exited" ? "exited" : "stopped";
+      row.innerHTML = `
+        <span class="dot ${stateCls}"></span>
+        <span class="row-main">
+          <span class="row-line"><span class="s-id"></span><span class="s-state ${stateCls}"></span></span>
+        </span>
+        <span class="s-name"></span>`;
+      row.querySelector(".s-id").textContent = r.id;
+      row.querySelector(".s-state").textContent = stTxt;
+      row.querySelector(".s-name").textContent = r.name;
+      row.title = `${key} · ${r.name}\n${r.command}`;
+      // 拖动排序（HTML5 DnD，委托在 #svc-tree 上）
+      row.draggable = true;
+      row.dataset.key = key;
+      row.addEventListener("click", () => select(key));
+      row.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        openSvcMenu(e, key);
+      });
+      group.appendChild(row);
+    }
+    ui.tree.appendChild(group);
+  }
+}
+
+// ---------------- 项目右键菜单（功能项 = 悬停按钮：start/stop/clone/edit） ----------------
+let menuProjId = null;
+
+function projMenuAct(act, pid) {
+  closeProjMenu();
+  if (act === "start") return projAction(pid, "proj_start");
+  if (act === "stop") return projAction(pid, "proj_stop");
+  if (act === "clone") {
+    invoke("clone_project", { id: pid, newId: null })
+      .then(async (newId) => {
+        toast(`项目 ${pid} 已克隆为 ${newId}`, false);
+        await refresh();
+      })
+      .catch((e) => toast(String(e), true));
+    return;
+  }
+  if (act === "edit") {
+    const proj = state.projects.find((p) => p.id === pid);
+    if (proj) openProjectModal(proj);
+    return;
+  }
+  if (act === "vcslog") return openVcsLogFlow(pid);
+  if (act === "vcsstatus") return openVcsStatusFlow(pid);
+}
+
+function openProjMenu(e, pid) {
+  menuProjId = pid;
+  const menu = $("proj-menu");
+  // VCS 两项只在已绑定工作空间时可用（可用状态与数据同源）
+  const proj = state.projects.find((p) => p.id === pid);
+  const bound = !!(proj && proj.workdir);
+  for (const act of ["vcslog", "vcsstatus"]) {
+    menu.querySelector(`[data-act="${act}"]`).classList.toggle("disabled", !bound);
+  }
+  menu.classList.remove("hidden");
+  // 先渲染再测尺寸，视口边缘内收
+  const r = menu.getBoundingClientRect();
+  const x = Math.min(e.clientX, window.innerWidth - r.width - 6);
+  const y = Math.min(e.clientY, window.innerHeight - r.height - 6);
+  menu.style.left = Math.max(4, x) + "px";
+  menu.style.top = Math.max(4, y) + "px";
+}
+function closeProjMenu() {
+  $("proj-menu").classList.add("hidden");
+  menuProjId = null;
+}
+// 菜单项点击（事件委托；禁用项不触发）
+$("proj-menu").addEventListener("click", (e) => {
+  const item = e.target.closest(".ctx-item");
+  if (item && !item.classList.contains("disabled") && menuProjId) projMenuAct(item.dataset.act, menuProjId);
+});
+// 其他位置左键 / 右键 → 关闭两个菜单（右键落在菜单本体或可弹出来源上时保留）
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#proj-menu") && !e.target.closest("#svc-menu")) closeAllMenus();
+});
+document.addEventListener("contextmenu", (e) => {
+  if (!e.target.closest(".proj-head") && !e.target.closest(".svc-row")) closeAllMenus();
+});
+window.addEventListener("blur", closeAllMenus);
+
+function closeAllMenus() {
+  closeProjMenu();
+  closeSvcMenu();
+}
+
+// ---------------- 服务右键菜单（名称/顺序/快捷键/可用状态与顶栏完全一致） ----------------
+let menuSvcKey = null;
+
+function serviceRow(key) {
+  return state.rows.find((r) => `${r.proj_id}/${r.id}` === key);
+}
+
+// 可用状态与顶栏一致：运行中禁用「启动/删除」，非运行中禁用「停止/重启」
+function applySvcMenuState(running) {
+  const menu = $("svc-menu");
+  const set = (act, dis) => menu.querySelector(`[data-act="${act}"]`).classList.toggle("disabled", dis);
+  set("start", running);
+  set("stop", !running);
+  set("restart", !running);
+  set("del", running);
+  // 排序边界：同项目第一个禁「上移」、最后一个禁「下移」
+  const key = menuSvcKey;
+  const siblings = key ? state.rows.filter((r) => r.proj_id === key.split("/")[0]) : [];
+  const i = siblings.findIndex((r) => `${r.proj_id}/${r.id}` === key);
+  set("mvup", i <= 0);
+  set("mvdown", i < 0 || i >= siblings.length - 1);
+}
+
+function openSvcMenu(e, key) {
+  closeProjMenu();
+  menuSvcKey = key;
+  const row = serviceRow(key);
+  applySvcMenuState(row?.state === "running");
+  const menu = $("svc-menu");
+  menu.classList.remove("hidden");
+  const r = menu.getBoundingClientRect();
+  const x = Math.min(e.clientX, window.innerWidth - r.width - 6);
+  const y = Math.min(e.clientY, window.innerHeight - r.height - 6);
+  menu.style.left = Math.max(4, x) + "px";
+  menu.style.top = Math.max(4, y) + "px";
+}
+function closeSvcMenu() {
+  $("svc-menu").classList.add("hidden");
+  menuSvcKey = null;
+}
+function svcMenuAct(act, key) {
+  closeSvcMenu();
+  if (act === "start") return doAction("svc_start", "启动", key);
+  if (act === "stop") return doAction("svc_stop", "停止", key);
+  if (act === "restart") return doAction("svc_restart", "重启", key);
+  if (act === "mvup" || act === "mvdown") return moveServiceFlow(key, act === "mvup" ? "up" : "down");
+  if (act === "edit") return editServiceFlow(key);
+  if (act === "clone") return cloneServiceFlow(key);
+  if (act === "del") return deleteServiceFlow(key);
+}
+
+// 上移/下移服务：交换声明位置并归一 order（侧栏顺序与启动顺序同步）
+async function moveServiceFlow(key, dir) {
+  try {
+    await invoke("move_service", { key, dir });
+    toast(`服务 ${key} 已${dir === "up" ? "上移" : "下移"}`, false);
+    await refresh();
+  } catch (e) {
+    toast(`排序失败: ${e}`, true);
+  }
+}
+
+// ---------------- 侧栏拖动排序（按住拖动：服务限同项目内，项目全局） ----------------
+const treeDrag = { kind: null, key: null }; // kind: "svc" | "proj"
+
+function clearDropMarkers() {
+  ui.tree.querySelectorAll(".drop-above,.drop-below").forEach((el) => el.classList.remove("drop-above", "drop-below"));
+}
+
+ui.tree.addEventListener("dragstart", (e) => {
+  const row = e.target.closest(".svc-row");
+  const head = e.target.closest(".proj-head");
+  if (row) {
+    treeDrag.kind = "svc";
+    treeDrag.key = row.dataset.key;
+  } else if (head) {
+    treeDrag.kind = "proj";
+    treeDrag.key = head.dataset.proj;
+  } else {
+    return;
+  }
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/plain", treeDrag.key);
+  e.target.closest(".svc-row,.proj-head").classList.add("dragging");
+});
+
+ui.tree.addEventListener("dragend", () => {
+  treeDrag.kind = null;
+  treeDrag.key = null;
+  clearDropMarkers();
+  ui.tree.querySelectorAll(".dragging").forEach((el) => el.classList.remove("dragging"));
+});
+
+ui.tree.addEventListener("dragover", (e) => {
+  if (!treeDrag.kind) return;
+  clearDropMarkers();
+  const t = e.target.closest(".svc-row,.proj-head");
+  if (!t || t.classList.contains("dragging")) return;
+  if (treeDrag.kind === "svc") {
+    // 服务只能落回自己项目内的其他服务行
+    if (!t.classList.contains("svc-row")) return;
+    if (t.dataset.key.split("/")[0] !== treeDrag.key.split("/")[0]) return;
+  } else if (!t.classList.contains("proj-head") || t.dataset.proj === treeDrag.key) {
+    return; // 项目只能落在其他项目头上
+  }
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  const r = t.getBoundingClientRect();
+  t.classList.add(e.clientY < r.top + r.height / 2 ? "drop-above" : "drop-below");
+});
+
+ui.tree.addEventListener("drop", (e) => {
+  if (!treeDrag.kind) return;
+  const t = e.target.closest(".svc-row,.proj-head");
+  if (!t || t.classList.contains("dragging")) return;
+  e.preventDefault();
+  const above = t.classList.contains("drop-above");
+  if (treeDrag.kind === "svc") {
+    const pid = treeDrag.key.split("/")[0];
+    const siblings = state.rows.filter((r) => r.proj_id === pid).map((r) => `${pid}/${r.id}`);
+    const i = siblings.indexOf(treeDrag.key);
+    const ti = siblings.indexOf(t.dataset.key);
+    if (i < 0 || ti < 0) return;
+    let ni = above ? ti : ti + 1; // 移除前语义
+    if (i < ni) ni -= 1;          // 换算为「移除后语义」
+    invoke("move_service_index", { key: treeDrag.key, index: ni })
+      .then(refresh)
+      .catch((err) => toast(`排序失败: ${err}`, true));
+  } else {
+    const ids = state.projects.map((p) => p.id);
+    const i = ids.indexOf(treeDrag.key);
+    const ti = ids.indexOf(t.dataset.proj);
+    if (i < 0 || ti < 0) return;
+    let ni = above ? ti : ti + 1;
+    if (i < ni) ni -= 1;
+    invoke("move_project_index", { id: treeDrag.key, index: ni })
+      .then(refresh)
+      .catch((err) => toast(`排序失败: ${err}`, true));
+  }
+  treeDrag.kind = null;
+  clearDropMarkers();
+});
+$("svc-menu").addEventListener("click", (e) => {
+  const item = e.target.closest(".ctx-item");
+  if (item && !item.classList.contains("disabled") && menuSvcKey) {
+    svcMenuAct(item.dataset.act, menuSvcKey);
+  }
+});
+
+// 服务动作的统一入口：顶栏按钮 / 右键菜单 / 快捷键共用
+async function doAction(cmd, label, key = state.selected) {
+  if (!key || state.actionLock) return;
+  state.actionLock = true;
+  try {
+    const msg = await invoke(cmd, { key });
+    toast(msg || `${label}成功`, false);
+    await refresh();
+  } catch (e) {
+    toast(`${label}失败: ${e}`, true);
+  } finally {
+    state.actionLock = false;
+  }
+}
+function editServiceFlow(key) {
+  const row = serviceRow(key);
+  if (row) openServiceModal(row, true);
+}
+async function cloneServiceFlow(key) {
+  try {
+    const newKey = await invoke("clone_service", { key, newId: null });
+    toast(`服务 ${key} 已克隆为 ${newKey}（默认停止）`, false);
+    await refresh();
+    select(newKey);
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+function deleteServiceFlow(key) {
+  confirmBox(`确定删除服务 ${key} ？该操作只删配置，不影响项目本身。`, async () => {
+    await invoke("delete_service", { key });
+    if (state.selected === key) {
+      state.selected = null;
+      state.logOffset = 0;
+      mainLogSt.count = 0;
+      ui.logBody.innerHTML = `<div class="log-placeholder">（暂无日志）</div>`;
+    }
+    toast(`服务 ${key} 已删除`, false);
+    await refresh();
+  });
+}
+
+// 快捷键：与右键菜单/顶栏同一套（Ctrl+Alt+S/X/R/E/C/D）；弹窗打开或焦点在输入框时不触发
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closeAllMenus();
+    return;
+  }
+  if (!e.ctrlKey || !e.altKey || e.shiftKey || !state.selected) return;
+  if (e.target.matches("input, textarea, select")) return;
+  if (document.querySelector(".overlay:not(.hidden)")) return;
+  const k = e.key.toLowerCase();
+  const run = { s: ["svc_start", "启动"], x: ["svc_stop", "停止"], r: ["svc_restart", "重启"] };
+  if (run[k]) {
+    e.preventDefault();
+    doAction(run[k][0], run[k][1]);
+  } else if (k === "e") {
+    e.preventDefault();
+    editServiceFlow(state.selected);
+  } else if (k === "c") {
+    e.preventDefault();
+    cloneServiceFlow(state.selected);
+  } else if (k === "d") {
+    e.preventDefault();
+    deleteServiceFlow(state.selected);
+  }
+});
+
+// ---------------- 项目一键启动/停止 ----------------
+const projLock = new Set();
+async function projAction(pid, cmd) {
+  if (projLock.has(pid)) return;
+  projLock.add(pid);
+  const label = cmd === "proj_start" ? "一键启动" : "一键停止";
+  toast(`${label} ${pid}：执行中（有端口就绪检测时可能需要数十秒）…`, false);
+  // 后端编排每步推送 proj://step，等待期实时更新提示
+  const unStep =
+    cmd === "proj_start"
+      ? await listen("proj://step", (ev) => toast(`${label} ${pid}：${ev.payload}`, false))
+      : null;
+  try {
+    const out = await invoke(cmd, { proj: pid });
+    toast(out.lines[out.lines.length - 1], !out.ok);
+    await refresh();
+  } catch (e) {
+    toast(`${label}失败: ${e}`, true);
+  } finally {
+    if (unStep) unStep();
+    projLock.delete(pid);
+  }
+}
+
+// ---------------- 渲染：顶栏 ----------------
+function renderTopbar() {
+  const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === state.selected);
+  if (!row) {
+    ui.topbar.innerHTML = `<div class="topbar-empty">在左侧选择一个服务，或先「＋ 项目 / ＋ 服务」</div>`;
+    return;
+  }
+  const key = `${row.proj_id}/${row.id}`;
+  const stCls = row.state === "running" ? "running" : row.state === "exited" ? "exited" : "stopped";
+  const meta = [];
+  if (row.state === "running" && row.pid) meta.push(`PID ${row.pid}`);
+  if (row.state === "running" && row.uptime != null) meta.push(`已运行 ${fmtUptime(row.uptime)}`);
+  ui.topbar.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "sel-head";
+  head.innerHTML = `
+    <span class="sel-title"></span>
+    <span class="pill ${stCls}"></span>
+    <span class="sel-meta"></span>
+    <span class="sel-spacer"></span>
+    <button class="btn btn-green" id="tb-start">▶ 启动</button>
+    <button class="btn btn-danger" id="tb-stop">■ 停止</button>
+    <button class="btn btn-warn" id="tb-restart">⟳ 重启</button>
+    <button class="btn" id="tb-edit">编辑</button>
+    <button class="btn" id="tb-clone" title="克隆为副本（命令/目录/环境/端口/依赖全保留）">克隆</button>
+    <button class="btn btn-ghost" id="tb-del">删除</button>`;
+  head.querySelector(".sel-title").textContent = key;
+  head.querySelector(".pill").textContent = stateText(row);
+  head.querySelector(".sel-meta").textContent = meta.join(" · ");
+  ui.topbar.appendChild(head);
+
+  const cmd = document.createElement("div");
+  cmd.className = "sel-cmd";
+  cmd.textContent = row.command;
+  cmd.title = row.command;
+  ui.topbar.appendChild(cmd);
+
+  // 可用状态与右键菜单一致：运行中禁用「启动/删除」，非运行中禁用「停止/重启」
+  const running = row.state === "running";
+  $("tb-start").disabled = running;
+  $("tb-stop").disabled = !running;
+  $("tb-restart").disabled = !running;
+  $("tb-del").disabled = running;
+  // 快捷键提示（与右键菜单同一套）
+  $("tb-start").title = "启动 (Ctrl+Alt+S)";
+  $("tb-stop").title = "停止 (Ctrl+Alt+X)";
+  $("tb-restart").title = "重启 (Ctrl+Alt+R)";
+  $("tb-edit").title = "编辑 (Ctrl+Alt+E)";
+  $("tb-clone").title = "克隆为副本（命令/目录/环境/端口/依赖全保留）(Ctrl+Alt+C)";
+  $("tb-del").title = "删除 (Ctrl+Alt+D)";
+
+  $("tb-start").addEventListener("click", () => doAction("svc_start", "启动", key));
+  $("tb-stop").addEventListener("click", () => doAction("svc_stop", "停止", key));
+  $("tb-restart").addEventListener("click", () => doAction("svc_restart", "重启", key));
+  $("tb-edit").addEventListener("click", () => editServiceFlow(key));
+  $("tb-clone").addEventListener("click", () => cloneServiceFlow(key));
+  $("tb-del").addEventListener("click", () => deleteServiceFlow(key));
+}
+
+// ---------------- 渲染：日志 ----------------
+// 通用折叠渲染：连续 [webpack.Progress] 行原位更新同一节点（spCollapseLines 见 log-collapse.js）。
+// st = {count, lastWasProgress}；主日志面板与首页每服务日志卡共用。
+function appendLinesToEl(body, lines, st, maxNodes) {
+  if (st.count === 0) body.innerHTML = "";
+  const { items, inProgress } = spCollapseLines(lines, st.lastWasProgress);
+  for (const it of items) {
+    if (it.kind === "progress") {
+      const last = body.lastElementChild;
+      if (st.lastWasProgress && last && last.dataset.progress === "1") {
+        last.textContent = "⏳ " + it.text; // 原位刷新：覆盖上一条进度摘要
+      } else {
+        const d = document.createElement("div");
+        d.className = "log-line progress";
+        d.dataset.progress = "1";
+        d.textContent = "⏳ " + it.text;
+        body.appendChild(d);
+        st.count++;
+      }
+    } else {
+      const d = document.createElement("div");
+      d.className = lineClass(it.text);
+      d.textContent = it.text;
+      body.appendChild(d);
+      st.count++;
+    }
+  }
+  st.lastWasProgress = inProgress;
+  while (st.count > maxNodes) {
+    body.removeChild(body.firstChild);
+    st.count--;
+  }
+}
+
+function appendLogLines(lines) {
+  appendLinesToEl(ui.logBody, lines, mainLogSt, LOG_MAX_NODES);
+  if (ui.autoscroll.checked) ui.logBody.scrollTop = ui.logBody.scrollHeight;
+}
+
+// ---------------- 数据轮询 ----------------
+async function refresh() {
+  try {
+    const ov = await invoke("overview");
+    state.projects = ov.projects;
+    state.rows = ov.services;
+    // 正在查看的项目首页：项目被删除时回退到服务视图
+    if (state.view === "project" && !state.projects.some((p) => p.id === state.projectHome)) {
+      const first = state.rows[0];
+      if (first) select(`${first.proj_id}/${first.id}`);
+      else {
+        state.view = "service";
+        state.projectHome = null;
+        restoreZoom();
+        ui.ph.hidden = true;
+        ui.topbar.classList.remove("hidden");
+        ui.logCard.classList.remove("hidden");
+      }
+    }
+    detectStateTransitions();
+    renderTree();
+    renderTopbar();
+    if (state.view === "project" && state.projectHome) renderPhLogs(state.projectHome); // 同步卡片状态徽章/按钮
+  } catch (e) {
+    toast("刷新失败: " + e, true);
+  }
+}
+
+// 服务状态变化检测：运行中 → 已退出 视为异常退出，按通知开关提醒
+function detectStateTransitions() {
+  for (const r of state.rows) {
+    const key = `${r.proj_id}/${r.id}`;
+    const prev = prevStateMap.get(key);
+    if (prev && prev !== r.state) {
+      if (prev === "running" && r.state === "exited" && state.settings?.notify) {
+        toast(`⚠ 服务 ${key} 已退出（可能异常终止）${r.exit_code != null ? `，退出码 ${r.exit_code}` : ""}`, true);
+      } else if (prev !== "running" && r.state === "running") {
+        // 正常启动不提醒
+      }
+    }
+    prevStateMap.set(key, r.state);
+  }
+}
+
+async function pollLog() {
+  if (state.view === "project") return pollProjectLogs(); // 项目首页：每服务日志卡增量跟随
+  if (!state.selected) return;
+  try {
+    const chunk = await invoke("read_log", { key: state.selected, offset: state.logOffset });
+    if (chunk.offset === 0 && chunk.lines.length > 0) {
+      ui.logBody.innerHTML = ""; // 轮转重置
+      mainLogSt.count = 0;
+      mainLogSt.lastWasProgress = false;
+    }
+    if (chunk.lines.length > 0) {
+      appendLogLines(chunk.lines);
+      state.logOffset = chunk.offset;
+    } else if (chunk.offset > state.logOffset) {
+      state.logOffset = chunk.offset;
+    }
+  } catch (_) { /* 服务被删除等情况静默 */ }
+}
+
+// ---------------- 动作 ----------------
+// doAction 已上移至「服务右键菜单」段（顶栏/右键/快捷键共用，支持显式 key）
+
+function select(key) {
+  state.selected = key;
+  state.view = "service";
+  state.projectHome = null;
+  restoreZoom(); // 正在放大首页卡片时先还原
+  ui.ph.hidden = true;
+  ui.topbar.classList.remove("hidden");
+  ui.logCard.classList.remove("hidden");
+  state.logOffset = 0;
+  mainLogSt.count = 0;
+  mainLogSt.lastWasProgress = false;
+  ui.logBody.innerHTML = `<div class="log-placeholder">（暂无日志）</div>`;
+  renderTree();
+  renderTopbar();
+  const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === key);
+  if (row) {
+    // read_log 的 offset 语义由后端管理；选中后先拉一次全量尾部由 offset=0 开始读，
+    // 后端 read_since 在 offset=0 时会读整个文件（可能很大），因此改为由前端尾部展示：
+    // 直接调 read_log 一次拿头部不可行，这里用后端返回的行数限制由 Rust 端处理。
+    pollLogFromTail();
+  }
+}
+
+// ---------------- 项目首页（点击项目名打开） ----------------
+function selectProject(pid) {
+  restoreZoom(); // 换项目时先还原放大的卡片
+  state.view = "project";
+  state.projectHome = pid;
+  state.selected = null;
+  ui.ph.hidden = false;
+  ui.topbar.classList.add("hidden");
+  ui.logCard.classList.add("hidden");
+  renderTree();
+  renderProjectHome(pid);
+}
+
+function renderProjectHome(pid) {
+  const p = state.projects.find((x) => x.id === pid);
+  $("ph-title").textContent = p ? `${p.name} (${pid})` : pid;
+  const pEl = $("ph-ws");
+  if (p && p.workdir) {
+    pEl.textContent = `工作空间: ${p.workdir}`;
+    pEl.title = p.workdir;
+  } else {
+    pEl.textContent = "未绑定工作空间";
+    pEl.title = "";
+  }
+  loadPhCommits(pid);
+  loadPhChanges(pid);
+  renderPhLogs(pid);
+}
+
+function phEmpty(text) {
+  const d = document.createElement("div");
+  d.className = "ph-empty";
+  d.textContent = text;
+  return d;
+}
+
+// 提交卡片构建（项目首页与「提交历史」弹窗共用）
+function buildCommitItem(c) {
+  const item = document.createElement("div");
+  item.className = "commit";
+  const head = document.createElement("div");
+  head.className = "commit-head";
+  head.innerHTML = `<span class="commit-rev"></span><span class="commit-author"></span><span class="commit-date"></span>`;
+  head.querySelector(".commit-rev").textContent = c.revision.slice(0, 8);
+  head.querySelector(".commit-author").textContent = c.author;
+  head.querySelector(".commit-date").textContent = fmtDate(c.date);
+  const msg = document.createElement("div");
+  msg.className = "commit-msg";
+  msg.textContent = c.message;
+  item.appendChild(head);
+  item.appendChild(msg);
+  if (c.files.length) {
+    const det = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = `变更文件（${c.files.length}）`;
+    det.appendChild(sum);
+    for (const f of c.files) {
+      const fl = document.createElement("div");
+      fl.className = "commit-file";
+      fl.innerHTML = `<span class="chg-act ${chgActCls(f.action)}"></span><span class="chg-path"></span>`;
+      fl.querySelector(".chg-act").textContent = f.action;
+      fl.querySelector(".chg-path").textContent = f.path;
+      det.appendChild(fl);
+    }
+    item.appendChild(det);
+  }
+  return item;
+}
+
+async function loadPhCommits(pid) {
+  const body = $("ph-commits");
+  body.innerHTML = "";
+  body.appendChild(phEmpty("加载中…"));
+  try {
+    const info = await invoke("vcs_info", { proj: pid });
+    vcsBadgeRender($("ph-vcs"), info.vcs);
+    if (!info.workdir) {
+      body.innerHTML = "";
+      body.appendChild(phEmpty("项目未绑定工作空间，可在「编辑项目」中绑定后查看"));
+      return;
+    }
+    if (!info.vcs) {
+      body.innerHTML = "";
+      body.appendChild(phEmpty("工作目录未检测到 Git/SVN 仓库（.git 或 .svn）"));
+      return;
+    }
+    const commits = await invoke("vcs_log", { proj: pid, limit: 10 });
+    body.innerHTML = "";
+    if (!commits.length) {
+      body.appendChild(phEmpty("仓库还没有提交记录"));
+      return;
+    }
+    for (const c of commits) body.appendChild(buildCommitItem(c));
+  } catch (e) {
+    body.innerHTML = "";
+    body.appendChild(phEmpty(String(e)));
+  }
+}
+
+async function loadPhChanges(pid) {
+  const body = $("ph-changes");
+  body.innerHTML = "";
+  body.appendChild(phEmpty("加载中…"));
+  try {
+    const info = await invoke("vcs_info", { proj: pid });
+    state.phInfo = info;
+    state.phSel = new Set(); // 重载后勾选清空
+    if (!info.workdir) {
+      body.innerHTML = "";
+      body.appendChild(phEmpty("项目未绑定工作空间，可在「编辑项目」中绑定后查看"));
+      updatePhCommitBar();
+      return;
+    }
+    if (!info.vcs) {
+      body.innerHTML = "";
+      body.appendChild(phEmpty("工作目录未检测到 Git/SVN 仓库（.git 或 .svn）"));
+      updatePhCommitBar();
+      return;
+    }
+    const changes = await invoke("vcs_status", { proj: pid });
+    body.innerHTML = "";
+    if (!changes.length) {
+      body.appendChild(phEmpty("工作区干净，没有待提交的变更"));
+      updatePhCommitBar();
+      return;
+    }
+    for (const f of changes) {
+      const row = document.createElement("div");
+      row.className = "commit-file";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "ph-chk";
+      cb.dataset.path = f.path;
+      cb.checked = false;
+      // SVN 未纳管/外部/丢失文件无法直接提交，禁勾选并说明
+      const svnUncommittable = info.vcs === "svn" && ["?", "!", "X", "~"].includes(f.action);
+      cb.disabled = svnUncommittable;
+      if (svnUncommittable) cb.title = "该文件 SVN 无法直接提交（未纳管等），需先 svn add 或处理";
+      cb.addEventListener("change", () => onPhCheckChange(cb));
+      row.appendChild(cb);
+      row.innerHTML += `<span class="chg-act ${chgActCls(f.action)}"></span><span class="chg-path"></span>`;
+      row.querySelector(".chg-act").textContent = f.action;
+      row.querySelector(".chg-path").textContent = f.path;
+      body.appendChild(row);
+    }
+    updatePhCommitBar();
+  } catch (e) {
+    body.innerHTML = "";
+    body.appendChild(phEmpty(String(e)));
+    updatePhCommitBar();
+  }
+}
+
+$("ph-log-refresh").addEventListener("click", () => state.projectHome && loadPhCommits(state.projectHome));
+$("ph-status-refresh").addEventListener("click", () => state.projectHome && loadPhChanges(state.projectHome));
+
+// ---------------- 项目首页：每服务一张日志卡（含启动/停止/重启） ----------------
+function phLogCard(key) {
+  return document.querySelector(`#ph-logs [data-key="${CSS.escape(key)}"]`);
+}
+
+function updatePhLogCard(card, r) {
+  const pill = card.querySelector(".pill");
+  const running = r.state === "running";
+  pill.className = `pill ${running ? "running" : r.state === "exited" ? "exited" : "stopped"}`;
+  pill.textContent = stateText(r);
+  // 与顶栏同一套守卫：运行中禁「启动」，非运行中禁「停止/重启」
+  card.querySelector('[data-act="start"]').disabled = running;
+  card.querySelector('[data-act="stop"]').disabled = !running;
+  card.querySelector('[data-act="restart"]').disabled = !running;
+}
+
+function buildPhLogCard(r) {
+  const key = `${r.proj_id}/${r.id}`;
+  const card = document.createElement("div");
+  card.className = "ph-log-card";
+  card.dataset.key = key;
+  const head = document.createElement("div");
+  head.className = "ph-log-head";
+  head.innerHTML = `
+    <span class="ph-log-name"></span><span class="pill stopped"></span><span class="ph-log-spacer"></span>
+    <button class="btn btn-green btn-sm" data-act="start" title="启动该服务">▶ 启动</button>
+    <button class="btn btn-danger btn-sm" data-act="stop" title="停止该服务">■ 停止</button>
+    <button class="btn btn-warn btn-sm" data-act="restart" title="重启该服务">⟳ 重启</button>
+    <button class="btn btn-ghost btn-sm ph-btn-scroll" title="暂停自动滚动（当前开启）">⏸ 滚动</button>
+    <button class="btn btn-ghost btn-sm ph-btn-clear" title="清空当前显示（不影响日志文件）">清屏</button>
+    <button class="btn btn-ghost btn-sm" data-zoom title="放大 / 还原（Esc 也可还原）">⛶</button>`;
+  head.querySelector(".ph-log-name").textContent = r.name ? `${r.name} (${r.id})` : r.id;
+  head.querySelector('[data-act="start"]').addEventListener("click", () => doAction("svc_start", "启动", key));
+  head.querySelector('[data-act="stop"]').addEventListener("click", () => doAction("svc_stop", "停止", key));
+  head.querySelector('[data-act="restart"]').addEventListener("click", () => doAction("svc_restart", "重启", key));
+  const body = document.createElement("div");
+  body.className = "ph-log-body";
+  body.innerHTML = `<div class="log-placeholder">（暂无日志）</div>`;
+  card.appendChild(head);
+  card.appendChild(body);
+  // 自动滚动暂停/恢复
+  const scrollBtn = head.querySelector(".ph-btn-scroll");
+  scrollBtn.addEventListener("click", () => {
+    const st = state.phLogSt.get(key);
+    if (!st) return;
+    st.autoscroll = !st.autoscroll;
+    scrollBtn.textContent = st.autoscroll ? "⏸ 滚动" : "▶ 滚动";
+    scrollBtn.title = st.autoscroll ? "暂停自动滚动（当前开启）" : "恢复自动滚动（当前暂停）";
+    if (st.autoscroll) body.scrollTop = body.scrollHeight;
+  });
+  // 清屏（仅清显示，文件与 offset 不动，后续增量照常追加）
+  head.querySelector(".ph-btn-clear").addEventListener("click", () => {
+    const st = state.phLogSt.get(key);
+    body.innerHTML = `<div class="log-placeholder">（已清屏，仅影响当前显示）</div>`;
+    if (st) {
+      st.count = 0;
+      st.lastWasProgress = false;
+    }
+  });
+  return card;
+}
+
+// 同步首页日志卡与最新服务列表（只增删/更新，不重建既有卡，避免悬停闪烁）
+function renderPhLogs(pid) {
+  const wrap = $("ph-logs");
+  const svcs = state.rows.filter((r) => r.proj_id === pid);
+  if (!svcs.length) {
+    wrap.innerHTML = "";
+    state.phLogSt.clear();
+    wrap.appendChild(phEmpty("该项目还没有服务，可在左侧「＋ 服务」添加"));
+    return;
+  }
+  const seen = new Set();
+  for (const r of svcs) {
+    const key = `${r.proj_id}/${r.id}`;
+    seen.add(key);
+    let card = phLogCard(key);
+    if (!card) {
+      // 首次打开过占位（空态提示）则清掉
+      if (!wrap.querySelector(".ph-log-card")) wrap.innerHTML = "";
+      card = buildPhLogCard(r);
+      wrap.appendChild(card);
+      state.phLogSt.set(key, { count: 0, lastWasProgress: false, offset: 0, autoscroll: true });
+      loadPhSvcTail(key);
+    }
+    updatePhLogCard(card, r);
+  }
+  for (const card of [...wrap.children]) {
+    if (card.classList.contains("ph-log-card") && !seen.has(card.dataset.key)) {
+      if (card.classList.contains("zoomed")) restoreZoom(); // 正在放大的卡被删：先还原再清
+      state.phLogSt.delete(card.dataset.key);
+      card.remove();
+    }
+  }
+}
+// 卡片放大/还原逻辑在 zoom-card.js（独立文件，restoreZoom 为全局函数）
+
+async function loadPhSvcTail(key) {
+  const st = state.phLogSt.get(key);
+  if (!st) return;
+  try {
+    const chunk = await invoke("read_log", { key, offset: 0 });
+    const card = phLogCard(key);
+    if (!card) return;
+    const body = card.querySelector(".ph-log-body");
+    // 后端返回整个文件；为避免大文件，前端只展示最后 200 行
+    appendLinesToEl(body, chunk.lines.slice(-200), st, PH_LOG_MAX);
+    st.offset = chunk.offset;
+    if (st.autoscroll) body.scrollTop = body.scrollHeight;
+  } catch (_) { /* 服务刚删/日志不存在时静默 */ }
+}
+
+// 首页打开期间：逐服务增量跟随日志
+async function pollProjectLogs() {
+  if (!state.projectHome) return;
+  for (const [key, st] of state.phLogSt) {
+    try {
+      const chunk = await invoke("read_log", { key, offset: st.offset });
+      const card = phLogCard(key);
+      if (!card) continue;
+      const body = card.querySelector(".ph-log-body");
+      if (chunk.offset === 0 && chunk.lines.length > 0) {
+        st.count = 0;
+        st.lastWasProgress = false; // 轮转重置
+      }
+      if (chunk.lines.length > 0) {
+        appendLinesToEl(body, chunk.lines, st, PH_LOG_MAX);
+        st.offset = chunk.offset;
+        if (st.autoscroll) body.scrollTop = body.scrollHeight;
+      } else if (chunk.offset > st.offset) {
+        st.offset = chunk.offset;
+      }
+    } catch (_) { /* 静默 */ }
+  }
+}
+
+// ---------------- 项目首页：待提交变更勾选与选择性提交 ----------------
+function updatePhCommitBar() {
+  const info = state.phInfo;
+  const bar = $("ph-commit-bar");
+  const show = !!(info && info.workdir && info.vcs);
+  bar.hidden = !show;
+  const count = $("ph-sel-count");
+  count.hidden = !show || state.phSel.size === 0;
+  count.textContent = `已选 ${state.phSel.size}`;
+  const has = state.phSel.size > 0;
+  $("btn-ph-commit").disabled = !has;
+  $("btn-ph-commit-push").disabled = !has;
+  // SVN 无推送概念：禁用并说明
+  const svn = info && info.vcs === "svn";
+  $("btn-ph-commit-push").title = svn ? "SVN 没有推送概念，点击等同「提交」" : "提交选中文件后推送到远程";
+}
+
+function onPhCheckChange(cb) {
+  if (cb.checked) state.phSel.add(cb.dataset.path);
+  else state.phSel.delete(cb.dataset.path);
+  updatePhCommitBar();
+}
+
+async function phCommit(push) {
+  const pid = state.projectHome;
+  if (!pid) return;
+  const msg = $("ph-commit-msg").value.trim();
+  if (!msg) { toast("请先填写提交信息", true); return; }
+  if (state.phSel.size === 0) { toast("请先勾选要提交的文件", true); return; }
+  const files = [...state.phSel];
+  $("btn-ph-commit").disabled = true;
+  $("btn-ph-commit-push").disabled = true;
+  try {
+    const summary = await invoke("vcs_commit", { proj: pid, files, message: msg, push });
+    toast(`提交完成：${summary}`, false);
+    $("ph-commit-msg").value = "";
+    state.phSel = new Set();
+    await Promise.all([loadPhChanges(pid), loadPhCommits(pid)]);
+  } catch (e) {
+    toast(`提交失败: ${e}`, true);
+    updatePhCommitBar(); // 恢复按钮可用性
+  }
+}
+$("btn-ph-commit").addEventListener("click", () => phCommit(false));
+$("btn-ph-commit-push").addEventListener("click", () => phCommit(true));
+
+// 选中服务时从尾部预热（读全文件末尾由 read_since offset=语义处理：传 0 会全读，
+// 所以这里先取文件大小再倒退 16KB）
+async function pollLogFromTail() {
+  try {
+    const chunk = await invoke("read_log", { key: state.selected, offset: 0 });
+    // 后端返回整个文件；为避免大文件，前端只展示最后 200 行
+    const lines = chunk.lines.slice(-200);
+    appendLogLines(lines);
+    state.logOffset = chunk.offset;
+    ui.logPath.textContent = "";
+    const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === state.selected);
+    if (row) ui.logPath.textContent = `data/logs/${row.proj_id}/${row.id}/svc.log`;
+  } catch (_) { }
+}
+
+// ---------------- 弹窗通用 ----------------
+function openModal(id) { $(id).classList.remove("hidden"); }
+function closeModal(id) { $(id).classList.add("hidden"); }
+document.querySelectorAll("[data-close]").forEach((b) => {
+  b.addEventListener("click", () => b.closest(".overlay").classList.add("hidden"));
+});
+// 点击遮罩关闭
+document.querySelectorAll(".overlay").forEach((ov) => {
+  ov.addEventListener("mousedown", (e) => { if (e.target === ov) ov.classList.add("hidden"); });
+});
+
+let confirmCb = null;
+function confirmBox(text, cb) {
+  $("confirm-text").textContent = text;
+  confirmCb = cb;
+  openModal("modal-confirm");
+}
+$("btn-confirm-ok").addEventListener("click", async () => {
+  closeModal("modal-confirm");
+  if (confirmCb) {
+    const cb = confirmCb;
+    confirmCb = null;
+    try { await cb(); } catch (e) { toast(String(e), true); }
+  }
+});
+
+// ---------------- 项目弹窗（添加 / 编辑共用） ----------------
+let projEditId = null; // 非 null = 编辑模式
+
+function openProjectModal(proj) {
+  projEditId = proj ? proj.id : null;
+  $("proj-modal-title").textContent = proj ? "编辑项目" : "添加项目";
+  $("f-proj-id").value = proj ? proj.id : "";
+  $("f-proj-id").disabled = !!proj; // id 不可变
+  $("f-proj-name").value = proj ? proj.name : "";
+  $("f-proj-remark").value = proj ? proj.remark : "";
+  // 工作空间：新建/编辑都支持。编辑=回显 + 绑定/解除按钮；新建=填写路径，保存时绑定
+  $("proj-ws-section").hidden = false;
+  $("btn-ws-bind").hidden = !proj;
+  $("btn-ws-unbind").hidden = !proj;
+  $("f-proj-workdir").value = proj ? proj.workdir || "" : "";
+  if (proj) {
+    refreshWsStatusLine(proj.id);
+  } else {
+    const el = $("f-proj-ws-status");
+    el.textContent = "未绑定（填写目录路径，保存项目时绑定）";
+    el.className = "ws-status off";
+  }
+  openModal("modal-project");
+  (proj ? $("f-proj-name") : $("f-proj-id")).focus();
+}
+
+// 新建模式：目录路径输入后即时预览版本控制类型（blur 触发，编辑模式走 refreshWsStatusLine）
+$("f-proj-workdir").addEventListener("change", async () => {
+  if (projEditId) return; // 编辑模式的状态行由绑定/解除/打开弹窗时刷新
+  const dir = $("f-proj-workdir").value.trim();
+  const el = $("f-proj-ws-status");
+  if (!dir) {
+    el.textContent = "未绑定（填写目录路径，保存项目时绑定）";
+    el.className = "ws-status off";
+    return;
+  }
+  try {
+    const vcs = await invoke("vcs_detect", { path: dir });
+    el.textContent = `${dir}（${vcs ? "检测到 " + vcs.toUpperCase() : "未检测到 Git/SVN"}）`;
+    el.className = "ws-status " + (vcs ? "on" : "warn");
+  } catch (_) { /* 检测失败保持原样 */ }
+});
+
+// ---------------- 工作空间绑定（可查看 / 切换 / 解除） ----------------
+async function refreshWsStatusLine(pid) {
+  const el = $("f-proj-ws-status");
+  try {
+    const info = await invoke("vcs_info", { proj: pid });
+    wsStatusRender(el, info);
+  } catch (e) {
+    el.textContent = `状态获取失败: ${e}`;
+  }
+}
+
+function wsStatusRender(el, info) {
+  if (!info.workdir) {
+    el.textContent = "未绑定（绑定后可用「提交历史 / 待提交变更」）";
+    el.className = "ws-status off";
+    return;
+  }
+  const vcs = info.vcs ? `检测到 ${info.vcs.toUpperCase()}` : "未检测到 Git/SVN 仓库";
+  el.textContent = `已绑定: ${info.workdir}（${vcs}）`;
+  el.className = "ws-status " + (info.vcs ? "on" : "warn");
+}
+
+$("btn-ws-bind").addEventListener("click", async () => {
+  if (!projEditId) return;
+  const dir = $("f-proj-workdir").value.trim();
+  if (!dir) { toast("请先填写工作目录路径", true); return; }
+  try {
+    const info = await invoke("bind_workspace", { proj: projEditId, path: dir });
+    wsStatusRender($("f-proj-ws-status"), info);
+    toast(
+      info.vcs
+        ? `工作空间已绑定（${info.vcs.toUpperCase()}）`
+        : "工作空间已绑定，但目录未检测到 Git/SVN 仓库",
+      !info.vcs,
+    );
+    await refresh();
+  } catch (e) {
+    toast(String(e), true);
+  }
+});
+
+$("btn-ws-unbind").addEventListener("click", () => {
+  if (!projEditId) return;
+  confirmBox(`解除项目 "${projEditId}" 的工作空间绑定？`, async () => {
+    const info = await invoke("unbind_workspace", { proj: projEditId });
+    $("f-proj-workdir").value = "";
+    wsStatusRender($("f-proj-ws-status"), info);
+    toast("已解除工作空间绑定", false);
+    await refresh();
+  });
+});
+
+// ---------------- 提交历史 / 待提交变更（Git/SVN 行为一致） ----------------
+function fmtDate(iso) {
+  // git: 2026-10-19T14:50:00+08:00 / svn: 2026-10-18T03:15:22.000000Z → 2026-10-19 14:50
+  return (iso || "").replace("T", " ").slice(0, 16);
+}
+
+function vcsBadgeRender(el, vcs) {
+  el.hidden = !vcs;
+  el.textContent = vcs ? vcs.toUpperCase() : "";
+}
+
+function chgActCls(action) {
+  const map = { M: "m", A: "a", D: "d", R: "r", C: "c", "!": "x", "~": "x", X: "x" };
+  return "act-" + (map[action] || "u"); // ? 及未知 → u（未纳管/其他）
+}
+
+let vcsLogPid = null;
+async function loadVcsLog(pid) {
+  const body = $("vcslog-body");
+  body.innerHTML = '<div class="empty-hint">加载中…</div>';
+  try {
+    const info = await invoke("vcs_info", { proj: pid });
+    vcsBadgeRender($("vcslog-vcs"), info.vcs);
+    const commits = await invoke("vcs_log", { proj: pid, limit: 30 });
+    if (!commits.length) {
+      body.innerHTML = '<div class="empty-hint">仓库还没有提交记录</div>';
+      return;
+    }
+    body.innerHTML = "";
+    for (const c of commits) body.appendChild(buildCommitItem(c));
+  } catch (e) {
+    body.innerHTML = "";
+    const err = document.createElement("div");
+    err.className = "empty-hint vcs-err";
+    err.textContent = String(e);
+    body.appendChild(err);
+  }
+}
+
+function openVcsLogFlow(pid) {
+  vcsLogPid = pid;
+  $("vcslog-title").textContent = `提交历史 — ${pid}`;
+  openModal("modal-vcslog");
+  loadVcsLog(pid);
+}
+$("btn-vcslog-refresh").addEventListener("click", () => vcsLogPid && loadVcsLog(vcsLogPid));
+
+let vcsStatusPid = null;
+async function loadVcsStatus(pid) {
+  const body = $("vcsstatus-body");
+  body.innerHTML = '<div class="empty-hint">加载中…</div>';
+  try {
+    const info = await invoke("vcs_info", { proj: pid });
+    vcsBadgeRender($("vcsstatus-vcs"), info.vcs);
+    const changes = await invoke("vcs_status", { proj: pid });
+    body.innerHTML = "";
+    if (!changes.length) {
+      const ok = document.createElement("div");
+      ok.className = "empty-hint";
+      ok.textContent = "没有待提交的变更（工作区干净）";
+      body.appendChild(ok);
+      return;
+    }
+    for (const f of changes) {
+      const row = document.createElement("div");
+      row.className = "commit-file";
+      row.innerHTML = `<span class="chg-act ${chgActCls(f.action)}"></span><span class="chg-path"></span>`;
+      row.querySelector(".chg-act").textContent = f.action;
+      row.querySelector(".chg-path").textContent = f.path;
+      body.appendChild(row);
+    }
+  } catch (e) {
+    body.innerHTML = "";
+    const err = document.createElement("div");
+    err.className = "empty-hint vcs-err";
+    err.textContent = String(e);
+    body.appendChild(err);
+  }
+}
+
+function openVcsStatusFlow(pid) {
+  vcsStatusPid = pid;
+  $("vcsstatus-title").textContent = `待提交变更 — ${pid}`;
+  openModal("modal-vcsstatus");
+  loadVcsStatus(pid);
+}
+$("btn-vcsstatus-refresh").addEventListener("click", () => vcsStatusPid && loadVcsStatus(vcsStatusPid));
+
+$("btn-add-project").addEventListener("click", () => openProjectModal(null));
+$("btn-proj-save").addEventListener("click", async () => {
+  const name = $("f-proj-name").value;
+  const remark = $("f-proj-remark").value;
+  const wd = $("f-proj-workdir").value.trim();
+  try {
+    if (projEditId) {
+      await invoke("edit_project", { id: projEditId, name, remark });
+      toast(`项目 "${projEditId}" 已更新`, false);
+    } else {
+      const id = $("f-proj-id").value;
+      const info = await invoke("add_project", { id, name, remark, workdir: wd || null });
+      toast(
+        wd
+          ? `项目 "${id.trim()}" 已添加，工作空间已绑定${info.vcs ? `（${info.vcs.toUpperCase()}）` : "（未检测到 Git/SVN）"}`
+          : `项目 "${id.trim()}" 已添加`,
+        false,
+      );
+    }
+    closeModal("modal-project");
+    await refresh();
+  } catch (e) {
+    toast(String(e), true); // 失败弹窗保持打开，便于修正（如目录不存在）
+  }
+});
+
+// ---------------- 服务弹窗 ----------------
+function fillProjSelect(selectedProj) {
+  const sel = $("f-svc-proj");
+  sel.innerHTML = "";
+  const ids = state.projects.map((p) => p.id);
+  if (ids.length === 0) ids.push(selectedProj || "");
+  for (const pid of ids) {
+    const opt = document.createElement("option");
+    opt.value = pid;
+    opt.textContent = pid;
+    sel.appendChild(opt);
+  }
+  sel.value = ids.includes(selectedProj) ? selectedProj : ids[0];
+}
+
+function openServiceModal(row, editing) {
+  const orig = editing ? row.id : null;
+  $("svc-modal-title").textContent = editing ? "编辑服务" : "添加服务";
+  fillProjSelect(editing ? row.proj_id : state.selected?.split("/")[0]);
+  $("f-svc-id").value = editing ? row.id : "";
+  $("f-svc-id").disabled = editing;
+  $("f-svc-name").value = editing ? row.name : "";
+  $("f-svc-command").value = editing ? row.command : "";
+  $("f-svc-workdir").value = editing ? row.workdir : "";
+  $("f-svc-env").value = editing
+    ? Object.entries(row.env).map(([k, v]) => `${k}=${v}`).join("\n")
+    : "";
+  $("f-svc-port").value = editing && row.port != null ? row.port : "";
+  $("f-svc-deps").value = editing && row.depends_on ? row.depends_on.join(",") : "";
+  $("f-svc-order").value = editing && row.order ? row.order : "";
+  $("f-svc-wait").value = editing && row.wait_secs != null ? row.wait_secs : "";
+  $("btn-svc-save").onclick = async () => {
+    const env = {};
+    for (const line of $("f-svc-env").value.split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      const i = t.indexOf("=");
+      if (i <= 0) { toast(`环境变量格式应为 K=V，收到 "${t}"`, true); return; }
+      env[t.slice(0, i).trim()] = t.slice(i + 1);
+    }
+    const num = (el, what) => {
+      const v = $(el).value.trim();
+      if (!v) return { ok: true, val: null };
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < (what === "port" ? 1 : what === "wait" ? 1 : -2147483648) || n > (what === "port" ? 65535 : what === "wait" ? 600 : 2147483647)) {
+        return { ok: false, msg: `${what} 应为有效整数（端口 1~65535，等待 1~600），收到 "${v}"` };
+      }
+      return { ok: true, val: n };
+    };
+    const p = num("f-svc-port", "port");
+    if (!p.ok) { toast(p.msg, true); return; }
+    const o = num("f-svc-order", "order");
+    if (!o.ok) { toast(o.msg, true); return; }
+    const w = num("f-svc-wait", "wait");
+    if (!w.ok) { toast(w.msg, true); return; }
+    if (w.val != null && p.val == null) { toast("「就绪等待」仅在配置了「就绪端口」时生效", true); return; }
+    try {
+      await invoke("save_service", {
+        proj: $("f-svc-proj").value,
+        id: $("f-svc-id").value,
+        name: $("f-svc-name").value,
+        command: $("f-svc-command").value,
+        workdir: $("f-svc-workdir").value,
+        env,
+        orig: orig,
+        port: p.val,
+        deps: $("f-svc-deps").value.trim(),
+        order: o.val,
+        wait: w.val,
+      });
+      closeModal("modal-service");
+      toast("服务已保存", false);
+      await refresh();
+    } catch (e) {
+      toast(String(e), true);
+    }
+  };
+  openModal("modal-service");
+  if (!editing) $("f-svc-id").focus();
+}
+
+$("btn-add-service").addEventListener("click", () => {
+  if (state.projects.length === 0) {
+    toast("请先添加项目", true);
+    return;
+  }
+  openServiceModal(null, false);
+});
+
+// ---------------- 日志工具栏 ----------------
+$("btn-clear-log").addEventListener("click", () => {
+  ui.logBody.innerHTML = `<div class="log-placeholder">（已清屏，仅影响当前显示）</div>`;
+  mainLogSt.count = 0;
+});
+
+// ---------------- 启动 ----------------
+async function init() {
+  try {
+    state.settings = await invoke("get_settings");
+  } catch (_) {
+    state.settings = { auto_start: false, notify: true, close_to_tray: true, theme: "dark" };
+  }
+  applyTheme(state.settings.theme);
+  await refresh();
+  // 默认显示首页：有项目则打开第一个项目的首页，否则回退服务视图
+  if (state.projects.length > 0) {
+    selectProject(state.projects[0].id);
+  } else if (state.rows.length > 0) {
+    select(`${state.rows[0].proj_id}/${state.rows[0].id}`);
+  }
+  setInterval(refresh, 1200);
+  setInterval(pollLog, 500);
+}
+init();

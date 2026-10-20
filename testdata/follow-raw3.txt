@@ -1,0 +1,3 @@
+45% modules89% module assets processing
+INFO  build finished, copy assets...
+92% emit100% done

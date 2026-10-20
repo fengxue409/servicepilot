@@ -1,0 +1,256 @@
+# servicepilot — 项目管理与运维工具
+
+> **当前版本：v1.0.0** ｜ Rust 实现，单文件二进制，零运行时依赖 ｜ Windows
+
+轻量级多项目/多服务进程管理器：
+把每个项目的启动服务（命令、工作目录、环境变量）登记进来，即可启动 / 停止 / 重启
+服务，并实时查看运行日志。提供**图形化管理台（GUI）**与**命令行（CLI）**两种使用方式，
+共享同一份配置与数据。
+
+> 典型场景：替代"开 N 个终端窗口各跑一个服务"，dev 版 mini-pm2。
+
+---
+
+## 一、构建
+
+依赖：Rust 1.75+（stable，MSVC 工具链）。任一目录下执行：
+
+```bash
+cargo build --release                # 产物: target/release/servicepilot.exe（CLI）
+cd src-tauri && cargo build --release  # 产物: src-tauri/target/release/servicepilot-tauri.exe（图形界面）
+```
+
+发布产物：`servicepilot.exe`（CLI，0.6MB）+ `servicepilot-tauri.exe`（图形界面，8MB），可拷贝到任意目录独立运行。
+（egui 版 GUI 保留在 `--features egui-gui` 下：`cargo build --release --features egui-gui`）
+
+**部署命名约定**（示例）：
+
+| 构建产物 | 部署名 |
+|----------|--------|
+| servicepilot.exe | ServicePilot.exe |
+| servicepilot-tauri.exe | ServicePilot-GUI.exe |
+
+数据目录为 exe 同级 `data/`（config.json / logs / state.json），整个目录拷走即完整便携版。
+
+## 二、图形化管理台（推荐日常使用，Tauri + WebView2）
+
+双击 **`servicepilot-gui.exe`** 即可打开，界面布局：
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ P ServicePilot 管理台           [＋项目] [＋服务]              │
+├───────────────┬──────────────────────────────────────────┤
+│ ● demo        │  demo/tree  [运行中]  PID 42724 · 0:03   │
+│   ● tree …    │  [▶ 启动] [■ 停止] [⟳ 重启] [编辑] [删除] │
+│   ○ node1 …   │  [命令预览条]                            │
+│ （状态灯实时） │  运行日志   ☑ 自动滚动   [清屏]           │
+│               │  tick 0                                  │
+│               │  tick 1 …（实时刷新，ERROR 红/WARN 橙）   │
+└───────────────┴──────────────────────────────────────────┘
+```
+
+- **窗口状态持久化**：关闭时记录窗口位置/大小/最大化状态，下次启动原位恢复；
+  内置多显示器安全校验——显示器被移除或分辨率改变导致窗口不可见时，自动回退到屏幕居中
+- **侧栏拖动排序**：按住服务行（限同项目内）或项目名长按拖动即可调序，松手落位；
+  顺序与一键启动顺序同步（拖动结果归一 `order`），右键菜单「上移/下移」同样可用；
+  CLI 对应 `svc mv <项目> <id> up|down`
+- 暗色/亮色双主题：侧栏「⚙ 设置」即时切换，选择持久化到 settings.json（下次启动无闪烁恢复）
+- **系统托盘**：关闭窗口默认最小化到托盘（服务继续运行），左键点托盘图标唤出主窗口，
+  右键菜单「打开主界面 / 退出应用」；可在设置中改为「关闭即退出」
+- **一键启动/停止**：鼠标悬停左侧项目行，出现 ▶ / ■ 按钮——按依赖顺序启动全部服务
+  （端口就绪等待、失败自动回滚），停止按依赖逆序；服务弹窗支持配置就绪端口、
+  依赖服务、启动顺序、就绪等待
+- **克隆**：项目行 ⧉（克隆整个项目含全部服务）、选中服务后顶栏「克隆」（克隆单个服务）——
+  新条目 id 自动取 `原名-copy / -copy2 / …`，名称加「副本」后缀，运行态不复制（默认停止）；
+  CLI 对应 `proj clone` / `svc clone`
+- **右键菜单**：右键项目行弹出「一键启动全部 / 一键停止全部 / 克隆项目 / 编辑项目」，
+  与悬停按钮（▶ ■ ⧉ ✎）功能项完全一致，Esc 或点击其他位置关闭；
+  项目编辑（名称/备注）在右键菜单或悬停 ✎ 均可打开
+- **设置项**：开机自启（写 HKCU Run 注册表）、服务状态通知（异常退出弹提醒）、
+  关闭行为、界面主题——均即时生效并持久化
+- 状态灯带呼吸动画、卡片式布局、平滑过渡与悬停反馈
+- 左侧服务树实时反映运行状态，点击选中即切换日志
+- 启动 / 停止 / 重启 / 编辑 / 删除全按钮化，操作结果 Toast 即时反馈
+- 添加 / 编辑弹窗：项目下拉、ID、名称、启动命令、工作目录、环境变量（每行 K=V）
+- 日志增量渲染（0.5s）、ERROR/WARN 着色、自动滚动可关、超长自动截断
+- 数据目录、跨会话重连逻辑与 CLI 完全一致，GUI 与 CLI 可交替使用同一份配置
+- 渲染走系统 WebView2（Chromium 内核），远程桌面与本地均流畅
+
+## 三、命令行模式
+
+| 模式 | 启动方式 | 说明 |
+|------|----------|------|
+| 交互模式 | `servicepilot`（无参数） | 进入 `ServicePilot>` 提示符，逐条敲命令 |
+| 一次性命令 | `servicepilot <命令> [参数]` | 适合脚本/快捷方式，如 `servicepilot start demo/backend` |
+
+两种模式命令完全一致。交互模式下 `logs -f` 跟读日志时**按回车退出跟读**（Ctrl+C 会直接退出工具）。
+
+## 四、数据目录
+
+配置与日志集中存放（目录不存在会自动创建）：
+
+```
+<data>/
+├── config.json        # 项目与服务配置（自动保存，原子写入）
+├── settings.json      # 应用设置（开机自启/通知/托盘行为/主题）
+├── state.json         # 运行状态（重启工具后自动重连运行中的进程）
+└── logs/
+    └── <项目>/<服务>/svc.log      # 每服务一个日志文件，5MB 轮转，保留 3 份
+```
+
+`<data>` 的确定顺序：环境变量 `SERVICEPILOT_HOME` → exe 同级 `data/` → 当前目录 `servicepilot-data/`。
+
+## 五、快速上手
+
+```text
+ServicePilot> proj add demo 演示项目 示例前后端
+ServicePilot> svc add demo backend 后端 --cmd "java -Dfile.encoding=UTF-8 -jar D:/apps/demo/target/app.jar --server.port=8080" --dir D:/apps/demo/target --port 8080
+ServicePilot> svc add demo frontend 前端 --cmd "npm.cmd run dev" --dir D:/apps/demo/web --env NODE_OPTIONS=--openssl-legacy-provider --deps backend
+ServicePilot> start demo              # ★ 一键启动：先启 backend，等 8080 端口就绪，再启 frontend
+ServicePilot> status                  # 状态总览（含 PORT 列）
+ServicePilot> logs -f demo/backend    # 跟读后端日志（按回车退出）
+ServicePilot> stop demo               # 一键停止（按依赖逆序）
+```
+
+服务地址支持**前缀匹配**：`start de/back` 等价于 `start demo/backend`（唯一匹配即可）。
+
+### 一键启动编排（start <项目> / start --all）
+
+- **启动顺序**：按 `--deps` 依赖做拓扑排序（检测未知依赖与循环依赖），同层按 `--order` 权重（小者先），再按声明顺序
+- **就绪判定**：配置了 `--port` 的服务，启动后轮询端口直到监听（`--wait` 秒，默认 30）；
+  未配置端口的只做进程存活观察（800ms）
+- **失败处理**：任一服务启动失败（拉起失败/进程即退/端口未就绪/端口被占用/项目内端口冲突）
+  都会给出明确错误，并**自动回滚**——逆序停止本次已拉起的服务；先前已在运行的服务不受影响
+- **一键停止**：`stop <项目>` / `stop --all` 按依赖逆序停止
+
+## 六、命令一览
+
+```
+项目管理
+  proj add <id> [名称] [备注]             添加项目
+  proj edit <id> [名称] [备注]            编辑项目显示信息（id 不可变，省略的字段保留）
+  proj clone <id> [新id]                  克隆项目（含全部服务，新项目默认全部停止）
+  proj rm <id>                            删除项目（运行中服务须先停止）
+  proj show <id>                          项目与服务详情（含运行状态）
+服务管理
+  svc add <项目> <id> <名称> --cmd <启动命令> [--dir <工作目录>] [--env K=V]...
+        [--port <端口>] [--order <n>] [--deps <id,id,...>] [--wait <秒>]
+  svc clone <项目> <id> [新id]            克隆服务（命令/目录/环境/端口/依赖全保留）
+  svc rm <项目> <id>                      删除服务
+  svc show <项目> <id>                    查看服务配置与状态
+  svc mv <项目> <id> up|down              服务上移/下移（界面顺序与启动顺序同步）
+运行控制
+  start   <项目>/<服务> | <项目> | --all  启动（<项目> = 一键启动编排，失败自动回滚）
+  stop    <项目>/<服务> | <项目> | --all  停止（<项目> = 依赖逆序一键停止）
+  restart <项目>/<服务> | <项目> | --all  重启
+  status / list                           全部服务状态总览表（含 PORT 列）
+日志
+  logs <项目>/<服务> [行数]               查看最近日志（默认 50 行）
+  logs -f <项目>/<服务> [行数]            跟读日志（交互模式按回车退出）
+其他
+  save                                    立即保存配置
+  help / version / exit
+```
+
+## 七、配置文件格式（config.json）
+
+> 以下 CLI 小节同样适用于 GUI——两者共享 config.json / state.json / logs。
+
+```json
+{
+  "projects": [
+    {
+      "id": "demo",
+      "name": "演示项目",
+      "remark": "示例前后端",
+      "services": [
+        {
+          "id": "backend",
+          "name": "后端",
+          "command": "java -Dfile.encoding=UTF-8 -jar D:/x/app.jar --server.port=8080",
+          "workdir": "D:/x/target",
+          "env": { "JAVA_HOME": "C:/Java/jdk17" },
+          "port": 8080,
+          "depends_on": [],
+          "order": 0,
+          "wait_secs": null
+        },
+        {
+          "id": "frontend",
+          "name": "前端",
+          "command": "npm.cmd run dev",
+          "workdir": "D:/x/ui",
+          "env": { "NODE_OPTIONS": "--openssl-legacy-provider" },
+          "port": null,
+          "depends_on": ["backend"],
+          "order": 0,
+          "wait_secs": null
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `port`：就绪检测端口（一键启动时等待该端口监听才算成功，并显示在 status 表 PORT 列）
+- `depends_on`：依赖的服务 id 列表（一键启动先启依赖；拓扑排序 + 循环/未知依赖检测）
+- `order`：同层启动顺序权重，小者先（默认 0，再按声明顺序）
+- `wait_secs`：端口就绪等待秒数（默认 30；仅配置了 port 时生效）
+- 旧配置文件没有这些字段也能正常加载（全部可选）
+- `command`：整串启动命令，支持引号包裹含空格的参数。需要 shell 语法（`&&`、重定向）时写
+  `cmd /c "cd /d D:/x && npm run dev"`（Linux/macOS 写 `sh -c "..."`）。
+- 直接编辑文件也行：改完在工具里执行 `save` 前先关闭工具，或重启工具加载。
+  文件损坏时启动会自动备份为 `config.json.bad-<时间戳>` 并以空配置继续。
+
+## 八、设计说明（模块划分）
+
+```
+src/
+├── lib.rs             核心库入口（CLI 与 GUI 共用）
+├── store.rs           配置模型与 JSON 持久化（临时文件 + rename 原子写、损坏备份）
+├── manager.rs         服务生命周期：spawn、Windows Job Object 进程树终止、
+│                      状态轮询、跨会话重连
+├── logsink.rs         日志：5MB×3 轮转（启动时检查）、tail / 增量 follow / read_since
+├── util.rs            命令拆分（引号感知）、时长格式化、表格打印、颜色
+├── main.rs            CLI 入口（REPL / 一次性子命令）
+├── commands.rs        CLI 命令实现
+├── repl.rs            交互循环
+└── bin/
+    └── servicepilot-egui.rs GUI 入口（egui/eframe 备用版，--features egui-gui）
+src-tauri/            Tauri 图形化管理台（正式 GUI）
+├── src/main.rs        IPC 命令层：overview/start/stop/restart/read_log/增删改/排序
+│                       + 托盘、关窗拦截与窗口状态恢复
+├── src/settings.rs    应用设置（settings.json 读写、开机自启注册表）
+├── src/window_state.rs 窗口状态持久化（位置/尺寸/最大化，多显示器可见性校验回退）
+├── tauri.conf.json    窗口与打包配置（WebView2、暗色、1220×800、禁用原生拖放）
+├── capabilities/      Tauri v2 能力声明
+└── icons/             应用图标（icon.ico 多尺寸 / tray.png 托盘专用）
+ui/                   Tauri 前端（纯静态，免构建）
+├── index.html         布局骨架（含主题预应用脚本，防启动闪烁）
+├── app.css            主题 token 化样式（dark 默认 / light 覆盖）
+└── app.js             渲染与 IPC 调用逻辑（含设置与状态变化通知）
+```
+
+关键机制：
+
+- **进程树终止**：Windows 用 Job Object（纯 Win32 调用，不依赖 taskkill），
+  子进程及其所有后代一锅端；Unix 侧子进程独立进程组 + `kill -9 -pgid`。
+  Job 挂载失败时（如父进程已在其他 Job 中）自动降级：taskkill 整树 → 直杀，三级兜底。
+- **日志链路**：子进程 stdout/stderr 直接重定向到日志文件（追加模式），
+  与工具进程生命周期完全解耦——工具退出后服务照常运行并继续写日志，无管道断裂问题。
+  每次启动时检查轮转（5MB，保留 3 份历史）。GUI 通过 read_since 增量读取。
+- **跨会话重连**：运行 PID 记入 `state.json`；工具重启时探测进程仍存活则重连
+  （可 stop 可看日志），已死则清理。
+- **异常处理**：所有 IO/解析错误均以 `✘` 提示行返回，不 panic；启动失败会提示
+  程序不存在/PATH 问题；配置损坏自动备份重建。
+
+## 九、已知边界
+
+- 工具退出后运行中的服务**不会**被关闭（守护式设计），下次启动自动重连；如需全停执行 `stop --all`。
+- 日志文件为子进程原生输出（无时间戳前缀）；轮转发生在服务启动时，运行期间不轮转。
+- `logs -f` 在一次性命令模式下会一直跟随到 Ctrl+C。
+- **webpack 进度单行刷新**：跟读时 `[webpack.Progress]` 行（含 `<s>` 杂散前缀/控制字符）
+  自动剥前缀并解析摘要，用 `\r` 回行首原地覆盖（空格补齐擦残留、按终端宽度截断、
+  显式 flush），进度序列期间不输出换行；普通日志行到来或退出跟读时补 `\n` 收尾。
+  历史尾部（tail 预热）中的进度行直接过滤。
+- 服务状态刷新是拉取式（执行命令时轮询），无后台定时器；进程被外部杀掉后状态在下一次 `status` 时更新。

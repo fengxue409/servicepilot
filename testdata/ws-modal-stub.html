@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="../ui/app.css" />
+<style>
+  /* 渲染桩全局重置（与 Tauri WebView 环境对齐）：缺了它 width:100%+border 会多 2px 假红 */
+  html { box-sizing: border-box; }
+  *, *::before, *::after { box-sizing: inherit; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  /* 禁用入场动画：headless 虚拟时间可能量到 scale(0.96) 起始帧（度量假象） */
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+</style>
+</head>
+<body>
+  <!-- 与 ui/index.html 的 modal-project 结构一致（overlay 打开态） -->
+  <div class="overlay" id="modal-project">
+    <div class="modal" id="m">
+      <div class="modal-title" id="proj-modal-title">编辑项目</div>
+      <div class="form" id="f">
+        <label>项目 ID<span class="req">*</span></label>
+        <input id="f-proj-id" value="ttv3" disabled />
+        <label>名称</label>
+        <input id="f-proj-name" value="演示项目" />
+        <label>备注</label>
+        <input id="f-proj-remark" value="" />
+        <div id="proj-ws-section" class="ws-section full">
+          <label>工作空间（本地工作目录，用于版本历史/待提交变更）</label>
+          <div class="ws-row">
+            <input id="f-proj-workdir" value="" />
+            <button class="btn btn-ghost btn-sm" id="btn-ws-bind">绑定</button>
+            <button class="btn btn-ghost btn-sm" id="btn-ws-unbind">解除</button>
+          </div>
+          <div class="ws-status" id="f-proj-ws-status">已绑定: D:/apps/demo（检测到 SVN）</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btn-proj-save">保存</button>
+        <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
+  <pre id="metrics" style="position:absolute;left:-99999px;top:0;visibility:hidden"></pre>
+  <script>
+    // 变异开关：#mutated 时去掉 .full（回归验证断言必须报红）
+    if (location.hash === "#mutated") {
+      document.getElementById("proj-ws-section").classList.remove("full");
+    }
+    // 长路径压力：状态行塞入超长文本，验证不撑破弹窗
+    document.getElementById("f-proj-ws-status").textContent =
+      "已绑定: D:/apps/demo/web/very/long/path/segments/here/and/more（检测到 SVN）";
+    const r = {};
+    const ws = document.getElementById("proj-ws-section");
+    const form = document.getElementById("f");
+    const modal = document.getElementById("m");
+    const label = ws.querySelector("label");
+    const row = ws.querySelector(".ws-row");
+    const input = document.getElementById("f-proj-workdir");
+    const bind = document.getElementById("btn-ws-bind");
+    const unbind = document.getElementById("btn-ws-unbind");
+    const status = document.getElementById("f-proj-ws-status");
+
+    // A1: section 占满 grid 两列（宽 = form 内容宽）
+    r.a1_full_row = Math.abs(ws.getBoundingClientRect().width - form.clientWidth) <= 1;
+    // A2: label 左对齐（左缘接近 section 左缘）且单行（高度 <= 24px，不被 96px 窄列压成竖条）
+    r.a2_label_left = Math.abs(label.getBoundingClientRect().left - ws.getBoundingClientRect().left) <= 2;
+    r.a2b_label_single_line = label.getBoundingClientRect().height <= 24;
+    // A3: 输入框与两个按钮同一行（垂直中心一致；align-items:center 下不同高度 top 本就不同）
+    const centers = [input, bind, unbind].map((el) => {
+      const b = el.getBoundingClientRect();
+      return b.top + b.height / 2;
+    });
+    r.a3_row_single_line = Math.max(...centers) - Math.min(...centers) <= 1;
+    // A4: 状态行长文本换行不撑破（自身无横向溢出 + modal 无横向溢出）
+    r.a4_status_no_overflow = status.scrollWidth <= status.clientWidth + 1;
+    r.a4b_modal_no_overflow = modal.scrollWidth <= modal.clientWidth + 1;
+    // A5: 行内元素不超出行（input+按钮总宽 <= row 宽）
+    const rowRight = row.getBoundingClientRect().right;
+    r.a5_row_contains = unbind.getBoundingClientRect().right <= rowRight + 1;
+    // A6: 视口无横向滚动（380 窄屏由外层脚本复测）
+    r.a6_viewport = document.documentElement.scrollWidth <= window.innerWidth + 1;
+
+    r.PASS = Object.entries(r).every(([k, v]) => k === "PASS" || v === true);
+    // 调试数值（定位用，不影响 PASS 判定）
+    r.dbg = {
+      form_cw: form.clientWidth, ws_w: +ws.getBoundingClientRect().width.toFixed(1),
+      ws_left: +ws.getBoundingClientRect().left.toFixed(1), form_left: form.getBoundingClientRect().left,
+      input_w: +input.getBoundingClientRect().width.toFixed(1),
+      modal_cw: modal.clientWidth,
+      gs: (() => { const cs = getComputedStyle(ws); return [cs.gridColumnStart, cs.gridColumnEnd, cs.justifySelf, cs.width].join("|"); })(),
+      gj: getComputedStyle(form).justifyItems,
+      rows: getComputedStyle(form).gridTemplateRows,
+      cols: getComputedStyle(form).gridTemplateColumns,
+    };
+    document.getElementById("metrics").textContent = JSON.stringify(r);
+  </script>
+</body>
+</html>

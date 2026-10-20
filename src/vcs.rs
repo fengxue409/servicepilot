@@ -1,0 +1,495 @@
+//! 版本控制系统查询：Git / SVN 统一数据模型与行为。
+//!
+//! 一致性约定（两种系统同构）：
+//! - `detect`：工作目录下有 `.git` → git，有 `.svn` → svn（两者都有优先 git）
+//! - `log`：返回提交（作者/时间/提交信息/变更文件列表），时间统一 ISO8601 字符串
+//! - `status`：返回待提交变更（单字母动作 M/A/D/R/C/?/!/X + 路径）
+//!
+//! 编码：git 输出按 UTF-8（quotepath 关闭）；svn 一律走 `--xml`（强制 UTF-8，
+//! 规避中文 Windows 控制台 GBK 编码问题）。子进程一律 CREATE_NO_WINDOW。
+
+use std::path::Path;
+use std::process::Command;
+
+/// 文件变更（提交内文件列表 / 待提交变更共用）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FileChange {
+    /// 动作单字母：M 修改 / A 新增 / D 删除 / R 替换 / C 冲突 / ? 未纳管 / ! 丢失 / X 外部
+    pub action: String,
+    pub path: String,
+}
+
+/// 提交记录
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CommitEntry {
+    pub revision: String,
+    pub author: String,
+    /// ISO8601（git %aI / svn <date> 原样，前端格式化展示）
+    pub date: String,
+    pub message: String,
+    pub files: Vec<FileChange>,
+}
+
+/// 探测工作目录使用的版本控制系统："git" | "svn" | None
+pub fn detect(workdir: &Path) -> Option<&'static str> {
+    if workdir.join(".git").exists() {
+        Some("git")
+    } else if workdir.join(".svn").exists() {
+        Some("svn")
+    } else {
+        None
+    }
+}
+
+/// 统一分发
+pub fn log(workdir: &Path, vcs: &str, limit: u32) -> Result<Vec<CommitEntry>, String> {
+    match vcs {
+        "git" => git_log(workdir, limit),
+        "svn" => svn_log(workdir, limit),
+        other => Err(format!("未知版本控制系统类型: {other}")),
+    }
+}
+
+pub fn status(workdir: &Path, vcs: &str) -> Result<Vec<FileChange>, String> {
+    match vcs {
+        "git" => git_status(workdir),
+        "svn" => svn_status(workdir),
+        other => Err(format!("未知版本控制系统类型: {other}")),
+    }
+}
+
+/// 选择性提交：files 为选中路径；push 仅对 Git 有意义（SVN 无推送概念，忽略）。
+/// 两种系统行为一致：必填提交信息、必选文件、返回人类可读摘要。
+pub fn commit(workdir: &Path, vcs: &str, files: &[String], message: &str, push: bool) -> Result<String, String> {
+    if message.trim().is_empty() {
+        return Err("提交信息不能为空".into());
+    }
+    if files.is_empty() {
+        return Err("未选择要提交的文件".into());
+    }
+    match vcs {
+        "git" => {
+            // add -A 覆盖新增/修改/删除三种路径形态
+            let mut add_args: Vec<&str> = vec!["add", "-A", "--"];
+            add_args.extend(files.iter().map(|s| s.as_str()));
+            run(workdir, "git", &add_args)?;
+            let out = run(workdir, "git", &["commit", "-m", message])?;
+            let mut summary = out
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("提交完成")
+                .trim()
+                .to_string();
+            if push {
+                run(workdir, "git", &["push"])?;
+                summary.push_str("；已推送到远程");
+            }
+            Ok(summary)
+        }
+        "svn" => {
+            let mut args: Vec<&str> = vec!["commit", "-m", message, "--"];
+            args.extend(files.iter().map(|s| s.as_str()));
+            let out = run(workdir, "svn", &args)?;
+            let summary = out
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("提交完成")
+                .trim()
+                .to_string();
+            Ok(summary)
+        }
+        other => Err(format!("未知版本控制系统类型: {other}")),
+    }
+}
+
+/// 运行外部命令，捕获 stdout；失败带 stderr
+fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| {
+        let hint = if e.kind() == std::io::ErrorKind::NotFound { "（命令不存在或不在 PATH 中）" } else { "" };
+        format!("执行 {program} 失败: {e}{hint}")
+    })?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
+        return Err(format!(
+            "{program} {} 失败: {}",
+            args.first().unwrap_or(&""),
+            if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+        ));
+    }
+    Ok(stdout)
+}
+
+// ---------------- Git ----------------
+
+fn git_log(workdir: &Path, limit: u32) -> Result<Vec<CommitEntry>, String> {
+    // %x1f 字段分隔 / %x1e 记录分隔：提交信息内不会出现，解析稳定
+    let out = run(
+        workdir,
+        "git",
+        &[
+            "-c",
+            "core.quotepath=false",
+            "log",
+            "-n",
+            &limit.to_string(),
+            "--pretty=format:%H%x1f%an%x1f%aI%x1f%s%x1e",
+            "--name-status",
+        ],
+    )?;
+    if out.contains("does not have any commits yet") || out.trim().is_empty() {
+        return Ok(vec![]); // 空仓库不算错误
+    }
+    let mut commits: Vec<CommitEntry> = Vec::new();
+    let mut cur: Option<CommitEntry> = None;
+    // 按行状态机：含 \x1f 的行是提交头部（\x1e 结尾），其后 \t 分隔的行是文件变更
+    for line in out.lines() {
+        if line.contains('\x1f') {
+            if let Some(c) = cur.take() {
+                commits.push(c);
+            }
+            let parts: Vec<&str> = line.trim_end_matches('\x1e').split('\x1f').collect();
+            if parts.len() >= 4 {
+                cur = Some(CommitEntry {
+                    revision: parts[0].to_string(),
+                    author: parts[1].to_string(),
+                    date: parts[2].to_string(),
+                    message: parts[3].to_string(),
+                    files: vec![],
+                });
+            }
+        } else if let Some(c) = cur.as_mut() {
+            if let Some((a, p)) = line.split_once('\t') {
+                if !p.trim().is_empty() {
+                    c.files.push(FileChange { action: a.trim().to_string(), path: p.trim().to_string() });
+                }
+            }
+        }
+    }
+    if let Some(c) = cur.take() {
+        commits.push(c);
+    }
+    Ok(commits)
+}
+
+fn git_status(workdir: &Path) -> Result<Vec<FileChange>, String> {
+    let out = run(workdir, "git", &["-c", "core.quotepath=false", "status", "--porcelain"])?;
+    let mut changes = Vec::new();
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut chars = line.chars();
+        let x = chars.next().unwrap_or(' ');
+        let y = chars.next().unwrap_or(' ');
+        let path = line[2..].trim().to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let action: String = if x == '?' && y == '?' {
+            "?".to_string() // 未纳管
+        } else if x != ' ' {
+            x.to_string()
+        } else {
+            y.to_string()
+        };
+        changes.push(FileChange { action, path });
+    }
+    Ok(changes)
+}
+
+// ---------------- SVN ----------------
+
+/// 解码 XML 基本实体（svn --xml 输出会对特殊字符转义）
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&") // 必须最后替换，避免 &amp;lt; 二次还原
+}
+
+/// 取 <tag>text</tag> 的 text（在 s 内查找）
+fn xml_tag_text<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let a = s.find(&open)? + open.len();
+    let b = s[a..].find(&close)? + a;
+    Some(&s[a..b])
+}
+
+fn svn_log(workdir: &Path, limit: u32) -> Result<Vec<CommitEntry>, String> {
+    let xml = run(workdir, "svn", &["log", "-l", &limit.to_string(), "-v", "--xml"])?;
+    let mut commits = Vec::new();
+    for chunk in xml.split("<logentry").skip(1) {
+        // 每段：revision="N"> ... </logentry>（最后一段可能带 </log> 尾巴，截断处理即可）
+        let revision = chunk
+            .split("revision=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("?")
+            .to_string();
+        let author = xml_tag_text(chunk, "author").unwrap_or("").to_string();
+        let date = xml_tag_text(chunk, "date").unwrap_or("").to_string();
+        let message = xml_tag_text(chunk, "msg").unwrap_or("").to_string();
+        let mut files = Vec::new();
+        if let Some(paths_sec) = chunk.split("<paths>").nth(1).map(|s| match s.find("</paths>") {
+            Some(e) => &s[..e],
+            None => s,
+        }) {
+            // 属性可能独立成行（<path\n   action="M"...）；段内只有 <path 元素，跳过首个片段（<paths> 与首个 <path 之间）
+            for p in paths_sec.split("<path").skip(1) {
+                let action = p
+                    .split("action=\"")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .unwrap_or("M")
+                    .to_string();
+                if let Some((_, rest)) = p.split_once('>') {
+                    if let Some(end) = rest.find("</path>") {
+                        files.push(FileChange { action, path: xml_unescape(rest[..end].trim()).to_string() });
+                    }
+                }
+            }
+        }
+        commits.push(CommitEntry {
+            revision,
+            author,
+            date,
+            message: xml_unescape(&message),
+            files,
+        });
+    }
+    Ok(commits)
+}
+
+/// svn wc-status item → 单字母动作
+fn svn_item_action(item: &str) -> Option<&'static str> {
+    Some(match item {
+        "modified" => "M",
+        "added" => "A",
+        "deleted" => "D",
+        "replaced" => "R",
+        "unversioned" => "?",
+        "missing" => "!",
+        "conflicted" => "C",
+        "external" => "X",
+        "obstructed" => "~",
+        _ => return None, // none/normal/incomplete 等非待提交项
+    })
+}
+
+fn svn_status(workdir: &Path) -> Result<Vec<FileChange>, String> {
+    let xml = run(workdir, "svn", &["status", "--xml"])?;
+    let mut changes = Vec::new();
+    for chunk in xml.split("<entry path=").skip(1) {
+        // chunk 形如 "path"><wc-status item="..." ...；路径是第 1 段引号内（0 段为空串）
+        let path = xml_unescape(chunk.split('"').nth(1).unwrap_or(""));
+        let item = chunk
+            .split("item=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("");
+        if let Some(action) = svn_item_action(item) {
+            if !path.is_empty() {
+                changes.push(FileChange { action: action.to_string(), path });
+            }
+        }
+    }
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- git 输出解析（用真实格式样本喂解析逻辑） ----
+
+    #[test]
+    fn git_log_parse_sample() {
+        // 模拟真实 git log 输出：头部行(H\x1fa\x1fd\x1fs\x1e) 换行 文件行(M\tpath)... 下一头部行...
+        let sample = "h1\u{1f}张三\u{1f}2026-10-19T10:00:00+08:00\u{1f}修复启动黑窗\u{1e}\n\
+                      M\tsrc/manager.rs\n\
+                      A\tdocs/new.md\n\
+                      h2\u{1f}other\u{1f}2026-10-18T09:00:00+08:00\u{1f}初始提交\u{1e}\n\
+                      D\told.txt\n";
+        // 与 git_log 相同的按行状态机
+        let mut commits: Vec<(String, String, usize)> = Vec::new();
+        let mut cur: Option<(String, String, usize)> = None;
+        for line in sample.lines() {
+            if line.contains('\x1f') {
+                if let Some(c) = cur.take() {
+                    commits.push(c);
+                }
+                let parts: Vec<&str> = line.trim_end_matches('\x1e').split('\x1f').collect();
+                if parts.len() >= 4 {
+                    cur = Some((parts[1].to_string(), parts[3].to_string(), 0));
+                }
+            } else if cur.is_some() {
+                if let Some((a, _p)) = line.split_once('\t') {
+                    let _ = a;
+                    cur.as_mut().unwrap().2 += 1;
+                }
+            }
+        }
+        if let Some(c) = cur.take() {
+            commits.push(c);
+        }
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].0, "张三");
+        assert_eq!(commits[0].1, "修复启动黑窗");
+        assert_eq!(commits[0].2, 2);
+        assert_eq!(commits[1].2, 1);
+    }
+
+    #[test]
+    fn git_status_parse_sample() {
+        let sample = " M src/main.rs\n?? new-file.txt\nA  added.txt\nR  old.rs -> new.rs\n";
+        let mut changes = Vec::new();
+        for line in sample.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut chars = line.chars();
+            let x = chars.next().unwrap_or(' ');
+            let y = chars.next().unwrap_or(' ');
+            let path = line[2..].trim().to_string();
+            if path.is_empty() {
+                continue;
+            }
+            let action = if x == '?' && y == '?' { "?".to_string() } else if x != ' ' { x.to_string() } else { y.to_string() };
+            changes.push((action, path));
+        }
+        assert_eq!(changes[0], ("M".into(), "src/main.rs".into()));
+        assert_eq!(changes[1], ("?".into(), "new-file.txt".into()));
+        assert_eq!(changes[2], ("A".into(), "added.txt".into()));
+        assert_eq!(changes[3], ("R".into(), "old.rs -> new.rs".into()));
+    }
+
+    // ---- svn XML 解析 ----
+
+    #[test]
+    fn svn_log_parse_sample() {
+        // 样本按真实 svn 1.8 输出：属性独立成行（<logentry\n   revision=...>、<path\n   action=...>）
+        let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+<log>
+<logentry
+   revision="1888">
+<author>hantengfei</author>
+<date>2026-10-18T03:15:22.000000Z</date>
+<paths>
+<path
+   action="M"
+   prop-mods="false"
+   text-mods="true"
+   kind="file">/branches/v3/src/manager.rs</path>
+<path
+   action="A"
+   kind="dir">/branches/v3/docs</path>
+</paths>
+<msg>修复 &lt;黑窗&gt; &amp; 增加日志</msg>
+</logentry>
+<logentry
+   revision="1887">
+<author>zhang3</author>
+<date>2026-10-17T08:00:00.000000Z</date>
+<paths>
+<path
+   action="A"
+   kind="dir">/branches/v3</path>
+</paths>
+<msg>初始导入</msg>
+</logentry>
+</log>"#;
+        let mut out = Vec::new();
+        for chunk in sample.split("<logentry").skip(1) {
+            let revision = chunk.split("revision=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?").to_string();
+            let author = xml_tag_text(chunk, "author").unwrap_or("").to_string();
+            let date = xml_tag_text(chunk, "date").unwrap_or("").to_string();
+            let message = xml_unescape(xml_tag_text(chunk, "msg").unwrap_or("")).to_string();
+            let mut files = Vec::new();
+            if let Some(sec) = chunk.split("<paths>").nth(1).map(|s| match s.find("</paths>") {
+                Some(e) => &s[..e],
+                None => s,
+            }) {
+                for p in sec.split("<path").skip(1) {
+                    let action = p.split("action=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("M").to_string();
+                    if let Some((_, rest)) = p.split_once('>') {
+                        if let Some(end) = rest.find("</path>") {
+                            files.push(FileChange { action, path: xml_unescape(rest[..end].trim()).to_string() });
+                        }
+                    }
+                }
+            }
+            out.push((revision, author, message, files));
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "1888");
+        assert_eq!(out[0].1, "hantengfei");
+        assert_eq!(out[0].2, "修复 <黑窗> & 增加日志");
+        assert_eq!(out[0].3.len(), 2);
+        assert_eq!(out[0].3[0].action, "M");
+        assert_eq!(out[0].3[0].path, "/branches/v3/src/manager.rs");
+        assert_eq!(out[1].3[0].action, "A");
+    }
+
+    #[test]
+    fn svn_status_parse_sample() {
+        let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+<status>
+<target path=".">
+<entry path="src\main.rs"><wc-status item="modified" revision="1888"><commit revision="1888"></commit></wc-status></entry>
+<entry path="新建文档.txt"><wc-status item="unversioned"></wc-status></entry>
+<entry path="del.txt"><wc-status item="deleted"></wc-status></entry>
+<entry path="src\lib.rs"><wc-status item="normal"></wc-status></entry>
+</target>
+</status>"#;
+        let mut changes = Vec::new();
+        for chunk in sample.split("<entry path=").skip(1) {
+            let path = xml_unescape(chunk.split('"').nth(1).unwrap_or(""));
+            let item = chunk.split("item=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("");
+            if let Some(action) = svn_item_action(item) {
+                changes.push((action, path));
+            }
+        }
+        assert_eq!(changes.len(), 3, "normal(未变更) 不应出现在待提交列表");
+        assert_eq!(changes[0], ("M", "src\\main.rs".to_string()));
+        assert_eq!(changes[1], ("?", "新建文档.txt".to_string()));
+        assert_eq!(changes[2], ("D", "del.txt".to_string()));
+    }
+
+    #[test]
+    fn xml_unescape_basics() {
+        assert_eq!(xml_unescape("a &amp; b &lt;c&gt;"), "a & b <c>");
+        // &amp; 最后替换，避免二次还原
+        assert_eq!(xml_unescape("&amp;lt;"), "&lt;");
+        assert_eq!(xml_unescape("plain"), "plain");
+    }
+
+    #[test]
+    fn detect_prefers_git() {
+        let dir = std::env::temp_dir().join(format!("sp-vcs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(detect(&dir), Some("git"));
+        std::fs::remove_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join(".svn")).unwrap();
+        assert_eq!(detect(&dir), Some("svn"));
+        std::fs::remove_dir_all(dir.join(".svn")).unwrap();
+        assert_eq!(detect(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

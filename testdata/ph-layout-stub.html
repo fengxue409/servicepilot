@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<!-- 项目首页卡片区布局量测桩：复用真实 app.css，断言写入 DOM（dump-dom 抓取）。
+     全局重置 + 禁用动画（.modal pop 动画会量出 0.96 倍宽度假数值）。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<link rel="stylesheet" href="../ui/app.css" />
+<style>
+  /* 渲染桩全局重置（与 Tauri WebView 对齐）：缺了它 width:100%+border 会多 2px 假红 */
+  html { box-sizing: border-box; }
+  *, *::before, *::after { box-sizing: inherit; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  /* 复现真实约束：html/body/#app 100% + body overflow:hidden（此时只有 .main 能滚） */
+  html, body, #app { height: 100%; overflow: hidden; }
+  main.main { height: 100%; }
+  /* 禁用所有动画/过渡，防止入场动画帧污染量测 */
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  /* 诊断输出：绝对定位，不参与文档流（否则撑高文档 → 最外层滚动条假红） */
+  #metrics { position: absolute; left: -99999px; top: 0; visibility: hidden; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<main class="main">
+  <section class="project-home" id="project-home">
+    <div class="ph-grid">
+      <div class="ph-card" id="card-a">
+        <div class="ph-card-head"><span>提交历史</span>
+          <button class="btn btn-ghost btn-sm">刷新</button>
+          <button class="btn btn-ghost btn-sm" data-zoom>⛶</button>
+        </div>
+        <div class="ph-body"></div>
+      </div>
+      <div class="ph-card" id="card-b">
+        <div class="ph-card-head"><span>待提交变更</span>
+          <button class="btn btn-ghost btn-sm" data-zoom>⛶</button>
+        </div>
+        <div class="ph-body"></div>
+        <div class="ph-commit-bar"><input /><button class="btn btn-sm">提交</button></div>
+      </div>
+    </div>
+    <div class="ph-logs" id="ph-logs">
+      <div class="ph-log-card" data-key="p/s1">
+        <div class="ph-log-head"><span class="ph-log-name">服务一</span><span class="pill stopped"></span><span class="ph-log-spacer"></span>
+          <button class="btn btn-sm">▶ 启动</button><button class="btn btn-ghost btn-sm ph-btn-scroll">⏸ 滚动</button>
+          <button class="btn btn-ghost btn-sm ph-btn-clear">清屏</button><button class="btn btn-ghost btn-sm" data-zoom>⛶</button>
+        </div>
+        <div class="ph-log-body" id="log1"></div>
+      </div>
+      <div class="ph-log-card" data-key="p/s2">
+        <div class="ph-log-head"><span class="ph-log-name">服务二</span></div>
+        <div class="ph-log-body" id="log2"></div>
+      </div>
+      <div class="ph-log-card" data-key="p/s3">
+        <div class="ph-log-head"><span class="ph-log-name">服务三</span></div>
+        <div class="ph-log-body" id="log3"></div>
+      </div>
+    </div>
+    <div id="ph-zoom" class="ph-zoom-overlay hidden"></div>
+  </section>
+</main>
+<pre id="metrics"></pre>
+<script src="../ui/zoom-card.js"></script>
+<script>
+const r = {};
+const $ = (id) => document.getElementById(id);
+const q = (s) => document.querySelector(s);
+function approx(a, b, tol) { return Math.abs(a - b) <= (tol || 1.5); }
+
+try {
+  const narrow = window.innerWidth <= 900; // ≤900px 断点：单列堆叠
+  const a = $("card-a"), b = $("card-b");
+  const s1 = q('[data-key="p/s1"]'), s2 = q('[data-key="p/s2"]'), s3 = q('[data-key="p/s3"]');
+  const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+
+  // A1: 默认两列并排（A 左 B 右顶对齐）；窄屏则纵向堆叠
+  r.a1_layout = narrow
+    ? rb.top >= ra.bottom - 1
+    : ra.right <= rb.left + 1 && approx(ra.top, rb.top);
+
+  // A2: 卡片等宽（两列各占一半）
+  r.a2_equal_width = approx(ra.width, rb.width);
+
+  // A3: 卡片高度固定为 460px（声明值生效）
+  r.a3_fixed_height = approx(ra.height, 460, 1) && approx(rb.height, 460, 1);
+
+  // A4: 日志卡布局：宽屏两列（s1/s2 第一行、s3 换行）；窄屏单列堆叠
+  const r1 = s1.getBoundingClientRect(), r2 = s2.getBoundingClientRect(), r3 = s3.getBoundingClientRect();
+  r.a4_logs_layout = narrow
+    ? r2.top >= r1.bottom - 1 && r3.top >= r2.bottom - 1
+    : r1.right <= r2.left + 1 && approx(r1.top, r2.top) && r3.top >= r1.bottom - 1;
+
+  // A5: 日志卡高度固定 360px，内容超出不撑高
+  const body1 = $("log1");
+  for (let i = 0; i < 300; i++) {
+    const d = document.createElement("div");
+    d.className = "log-line";
+    d.textContent = "line " + i + " some log content here";
+    body1.appendChild(d);
+  }
+  const r1b = s1.getBoundingClientRect();
+  r.a5_logcard_fixed = approx(r1.height, 360, 1) && approx(r1b.height, 360, 1) && body1.scrollHeight > body1.clientHeight;
+
+  // A6: 无横向溢出
+  r.a6_no_h_overflow = document.documentElement.scrollWidth <= window.innerWidth + 1;
+
+  // A12: 纵向可滚 —— main 内容超高时自身能滚（body overflow:hidden 下这是唯一滚动途径）
+  const mn = q("main");
+  r.a12_v_scroll = mn.scrollHeight > mn.clientHeight && (mn.scrollTop = 400, mn.scrollTop > 0);
+
+  // A7: 卡内 body 滚动（.ph-body / .ph-log-body overflow-y auto）
+  r.a7_scrollable = getComputedStyle(q(".ph-body")).overflowY === "auto" && getComputedStyle(body1).overflowY === "auto";
+
+  // A8: 放大机制 —— zoomed 卡移入遮罩、尺寸 94vh、还原回原位
+  document.querySelector('[data-zoom]').click(); // card-a 的 ⛶
+  const ov = $("ph-zoom");
+  r.a8_zoom_moves = !ov.classList.contains("hidden") && ov.contains(a) && a.classList.contains("zoomed");
+  const rz = a.getBoundingClientRect();
+  r.a9_zoom_size = rz.height > window.innerHeight * 0.9;
+  // 还原
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  r.a10_restore_back = ov.classList.contains("hidden") && !a.classList.contains("zoomed") && q(".ph-grid") === a.parentNode;
+
+  // Esc 后再次点 ⛶ 可重新放大（可反复切换）
+  q('[data-zoom]').click();
+  r.a11_rezoom = ov.contains(a);
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+} catch (err) {
+  r.fatal = String(err && err.stack || err);
+}
+r.PASS = Object.entries(r).every(([k, v]) => k === "PASS" || v === true);
+document.getElementById("metrics").textContent = JSON.stringify(r);
+</script>
+</body>
+</html>
