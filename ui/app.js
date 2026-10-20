@@ -877,7 +877,10 @@ $("ph-status-refresh").addEventListener("click", () => state.projectHome && load
 
 // ---------------- 项目首页：每服务一张日志卡（含启动/停止/重启） ----------------
 function phLogCard(key) {
-  return document.querySelector(`#ph-logs [data-key="${CSS.escape(key)}"]`);
+  // 放大中的卡片在 #ph-zoom 遮罩层里（不在 #ph-logs）：一并查找，
+  // 否则放大期间 renderPhLogs 会误判「无卡」而重建，还原后出现重复卡片
+  const sel = `[data-key="${CSS.escape(key)}"]`;
+  return document.querySelector(`#ph-logs ${sel}, #ph-zoom ${sel}`);
 }
 
 function updatePhLogCard(card, r) {
@@ -962,9 +965,13 @@ function renderPhLogs(pid) {
     }
     updatePhLogCard(card, r);
   }
+  // 放大中的卡片不在 #ph-logs 内：其服务被删时先还原，让下面的清理循环接管
+  const zoomedCard = document.querySelector("#ph-zoom .zoomed");
+  if (zoomedCard && zoomedCard.classList.contains("ph-log-card") && !seen.has(zoomedCard.dataset.key)) {
+    restoreZoom();
+  }
   for (const card of [...wrap.children]) {
     if (card.classList.contains("ph-log-card") && !seen.has(card.dataset.key)) {
-      if (card.classList.contains("zoomed")) restoreZoom(); // 正在放大的卡被删：先还原再清
       state.phLogSt.delete(card.dataset.key);
       card.remove();
     }
