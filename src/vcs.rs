@@ -294,7 +294,117 @@ fn svn_item_action(item: &str) -> Option<&'static str> {
 
 fn svn_status(workdir: &Path) -> Result<Vec<FileChange>, String> {
     let xml = run(workdir, "svn", &["status", "--xml"])?;
-    Ok(parse_svn_status(&xml))
+    let patterns = load_ignore_patterns(workdir);
+    Ok(filter_ignored(parse_svn_status(&xml), &patterns))
+}
+
+// ---------------- 忽略规则（.svnignore / .gitignore） ----------------
+
+/// 读取工作区根的忽略规则文件（.svnignore 与 .gitignore 都认，供 svn 未纳管条目过滤）。
+/// git 侧由 git 本身遵守 .gitignore，无需应用层处理。
+fn load_ignore_patterns(workdir: &Path) -> Vec<String> {
+    let mut pats = Vec::new();
+    for name in [".svnignore", ".gitignore"] {
+        if let Ok(text) = std::fs::read_to_string(workdir.join(name)) {
+            for line in text.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                pats.push(l.to_string());
+            }
+        }
+    }
+    pats
+}
+
+/// 过滤未纳管（"?"）条目：命中忽略规则的 ? 不再出现在待提交列表。
+/// 已纳管的 M/A/D 条目是真实改动，始终保留（与 git 的 ignore 语义一致：不影响已跟踪文件）。
+fn filter_ignored(changes: Vec<FileChange>, patterns: &[String]) -> Vec<FileChange> {
+    if patterns.is_empty() {
+        return changes;
+    }
+    changes
+        .into_iter()
+        .filter(|c| !(c.action == "?" && path_ignored(&c.path, patterns)))
+        .collect()
+}
+
+/// 路径是否命中忽略规则（gitignore 风格子集）。
+/// 无 / 的模式匹配任意层级的段（`*.log`、`node_modules`）；含 / 锚定相对根；
+/// 尾 / 仅目录；`*` 不跨目录段、`**` 跨段、`?` 单字符。svn 的路径用 \ 分隔，先归一成 /。
+fn path_ignored(path: &str, patterns: &[String]) -> bool {
+    let norm = path.replace('\\', "/");
+    for p in patterns {
+        let mut pat = p.as_str();
+        let dir_only = pat.ends_with('/');
+        if dir_only {
+            pat = &pat[..pat.len() - 1];
+        }
+        let anchored = pat.starts_with('/');
+        if anchored {
+            pat = &pat[1..];
+        }
+        if pat.is_empty() {
+            continue;
+        }
+        let hit = if anchored && !pat.contains('/') {
+            // 锚定的纯名：只匹配根目录下的该文件/目录本身
+            norm == pat || norm.starts_with(&format!("{pat}/"))
+        } else if pat.contains('/') {
+            // 路径形态（锚定相对根）：模式命中路径本身或其任一祖先目录即忽略
+            //（如 **/tmp 命中 a/b/tmp ⇒ a/b/tmp/x 一并忽略；目录模式即前缀语义）
+            let mut pre = String::new();
+            let mut hit = false;
+            for (i, seg) in norm.split('/').enumerate() {
+                if i > 0 {
+                    pre.push('/');
+                }
+                pre.push_str(seg);
+                if glob_match(pat.as_bytes(), pre.as_bytes()) {
+                    hit = true;
+                    break;
+                }
+            }
+            hit
+        } else if dir_only {
+            // 目录名：任一层级段命中即忽略（其下内容也带该段）
+            norm.split('/').any(|seg| seg == pat)
+        } else {
+            // 文件/通配名：任一层级段匹配
+            norm.split('/').any(|seg| glob_match(pat.as_bytes(), seg.as_bytes()))
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// 通配匹配：`**` 匹配任意字符（含 /），`*` 匹配但不跨 /，`?` 单字符（不跨 /）
+fn glob_match(p: &[u8], t: &[u8]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    match p[0] {
+        b'*' => {
+            if p.len() >= 2 && p[1] == b'*' {
+                (0..=t.len()).any(|i| glob_match(&p[2..], &t[i..]))
+            } else {
+                for i in 0..=t.len() {
+                    if i > 0 && t[i - 1] == b'/' {
+                        break; // 单星不跨目录段
+                    }
+                    if glob_match(&p[1..], &t[i..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+        b'?' => !t.is_empty() && t[0] != b'/' && glob_match(&p[1..], &t[1..]),
+        c => !t.is_empty() && t[0] == c && glob_match(&p[1..], &t[1..]),
+    }
 }
 
 /// 解析 `svn status --xml` 输出。
@@ -514,6 +624,73 @@ mod tests {
         // 兼容同行的紧凑写法（部分 svn 版本/工具会输出单行形态）
         let sample = r#"<status><target path="."><entry path="a.txt"><wc-status item="modified"/></entry></target></status>"#;
         assert_eq!(parse_svn_status(sample), vec![FileChange { action: "M".into(), path: "a.txt".into() }]);
+    }
+
+    // ---- 忽略规则（.svnignore / .gitignore） ----
+
+    fn ig(pat: &str) -> Vec<String> {
+        vec![pat.to_string()]
+    }
+
+    #[test]
+    fn ignore_glob_semantics() {
+        // 无 /：任意层级的段匹配
+        assert!(path_ignored("a/b/debug.log", &ig("*.log")));
+        assert!(path_ignored("target", &ig("target")));
+        assert!(path_ignored("x/target/y.rs", &ig("target")));
+        assert!(!path_ignored("a.txt", &ig("*.log")));
+        assert!(!path_ignored("logx.txt", &ig("*.log")), "通配必须整段匹配");
+        // 尾 /：仅目录，其下全部忽略
+        assert!(path_ignored("node_modules", &ig("node_modules/")));
+        assert!(path_ignored("node_modules/x/y.js", &ig("node_modules/")));
+        assert!(!path_ignored("node_modules.txt", &ig("node_modules/")));
+        // 行首 /：锚定根
+        assert!(path_ignored("build/out.js", &ig("/build/")));
+        assert!(!path_ignored("src/build/out.js", &ig("/build/")));
+        // 含 / 路径形态：* 不跨段
+        assert!(path_ignored("doc/a.html", &ig("doc/*.html")));
+        assert!(!path_ignored("doc/sub/a.html", &ig("doc/*.html")));
+        // ** 跨段；? 单字符
+        assert!(path_ignored("a/b/tmp/x", &ig("**/tmp")));
+        assert!(path_ignored("ab.log", &ig("a?.log")));
+        assert!(!path_ignored("abc.log", &ig("a?.log")));
+        // svn 反斜杠路径归一：直接子文件命中，孙级不命中（* 不跨段）
+        assert!(path_ignored("doc\\a.html", &ig("doc/*.html")));
+        assert!(!path_ignored("doc\\子目录\\a.html", &ig("doc/*.html")));
+    }
+
+    #[test]
+    fn filter_ignored_only_unversioned() {
+        let changes = vec![
+            FileChange { action: "M".into(), path: "src\\main.rs".into() },
+            FileChange { action: "?".into(), path: "debug.log".into() },
+            FileChange { action: "A".into(), path: "log.log".into() }, // 已纳管：即使命中规则也保留
+            FileChange { action: "?".into(), path: "x\\node_modules\\y.js".into() },
+        ];
+        let out = filter_ignored(changes, &ig("*.log"));
+        assert_eq!(out.len(), 3, "只过滤 ? 条目，M/A 不受影响");
+        assert_eq!(out[0].path, "src\\main.rs");
+        assert_eq!(out[1].path, "log.log");
+        assert_eq!(out[2].path, "x\\node_modules\\y.js");
+    }
+
+    #[test]
+    fn load_ignore_patterns_reads_both_files() {
+        let dir = std::env::temp_dir().join(format!("sp-ig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), "*.log\n# 注释行\n\nnode_modules/\n").unwrap();
+        std::fs::write(dir.join(".svnignore"), "/build/\n").unwrap();
+        // 加载顺序：.svnignore 在前、.gitignore 在后
+        let pats = load_ignore_patterns(&dir);
+        assert_eq!(pats, vec!["/build/", "*.log", "node_modules/"]);
+        assert!(path_ignored("a.log", &pats));
+        assert!(path_ignored("build", &pats));
+        assert!(!path_ignored("src.rs", &pats));
+        // 两个文件都不存在 → 空规则，不过滤
+        let empty = load_ignore_patterns(Path::new("Z:/no-such-dir"));
+        assert!(empty.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
