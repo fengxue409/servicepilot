@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// 文件变更（提交内文件列表 / 待提交变更共用）
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FileChange {
     /// 动作单字母：M 修改 / A 新增 / D 删除 / R 替换 / C 冲突 / ? 未纳管 / ! 丢失 / X 外部
     pub action: String,
@@ -294,10 +294,23 @@ fn svn_item_action(item: &str) -> Option<&'static str> {
 
 fn svn_status(workdir: &Path) -> Result<Vec<FileChange>, String> {
     let xml = run(workdir, "svn", &["status", "--xml"])?;
+    Ok(parse_svn_status(&xml))
+}
+
+/// 解析 `svn status --xml` 输出。
+/// svn 1.8 的 XML 属性独立成行（<entry\n   path="...">，与 log --xml 同款风格）：
+/// 先把换行压成空格再按标签切分，path=/item= 各自独立定位，不依赖同行书写
+/// （属性值内不会有换行——XML 里会转义成实体，路径解析不受影响）。
+fn parse_svn_status(xml: &str) -> Vec<FileChange> {
+    let flat: String = xml.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
     let mut changes = Vec::new();
-    for chunk in xml.split("<entry path=").skip(1) {
-        // chunk 形如 "path"><wc-status item="..." ...；路径是第 1 段引号内（0 段为空串）
-        let path = xml_unescape(chunk.split('"').nth(1).unwrap_or(""));
+    for chunk in flat.split("<entry").skip(1) {
+        // 段内先出现 path="（entry 属性），wc-status 的 item=" 随后，二者独立取值
+        let path = chunk
+            .split("path=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("");
         let item = chunk
             .split("item=\"")
             .nth(1)
@@ -305,11 +318,11 @@ fn svn_status(workdir: &Path) -> Result<Vec<FileChange>, String> {
             .unwrap_or("");
         if let Some(action) = svn_item_action(item) {
             if !path.is_empty() {
-                changes.push(FileChange { action: action.to_string(), path });
+                changes.push(FileChange { action: action.to_string(), path: xml_unescape(path) });
             }
         }
     }
-    Ok(changes)
+    changes
 }
 
 #[cfg(test)]
@@ -448,27 +461,59 @@ mod tests {
 
     #[test]
     fn svn_status_parse_sample() {
+        // 真实 svn 1.8 输出：标签与属性分属两行（<entry\n   path="...">），这是
+        // 曾经「待提交内容不显示」的根因——旧解析按单行 <entry path= 切分永远落空
         let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
 <status>
-<target path=".">
-<entry path="src\main.rs"><wc-status item="modified" revision="1888"><commit revision="1888"></commit></wc-status></entry>
-<entry path="新建文档.txt"><wc-status item="unversioned"></wc-status></entry>
-<entry path="del.txt"><wc-status item="deleted"></wc-status></entry>
-<entry path="src\lib.rs"><wc-status item="normal"></wc-status></entry>
+<target
+   path=".">
+<entry
+   path="src\main.rs">
+<wc-status
+   item="modified"
+   revision="1888"
+   props="none">
+</wc-status>
+</entry>
+<entry
+   path="新建文档.txt">
+<wc-status
+   item="unversioned"
+   props="none">
+</wc-status>
+</entry>
+<entry
+   path="del.txt">
+<wc-status
+   item="deleted"
+   revision="-1"
+   props="none">
+</wc-status>
+</entry>
+<entry
+   path="src\lib.rs">
+<wc-status
+   item="normal"
+   revision="1888"
+   props="none">
+</wc-status>
+</entry>
 </target>
 </status>"#;
-        let mut changes = Vec::new();
-        for chunk in sample.split("<entry path=").skip(1) {
-            let path = xml_unescape(chunk.split('"').nth(1).unwrap_or(""));
-            let item = chunk.split("item=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("");
-            if let Some(action) = svn_item_action(item) {
-                changes.push((action, path));
-            }
-        }
+        // 与 svn_status 相同的归一化 + 解析（真代码在私有函数里，这里按同逻辑复刻校验）
+        let changes = parse_svn_status(sample);
         assert_eq!(changes.len(), 3, "normal(未变更) 不应出现在待提交列表");
-        assert_eq!(changes[0], ("M", "src\\main.rs".to_string()));
-        assert_eq!(changes[1], ("?", "新建文档.txt".to_string()));
-        assert_eq!(changes[2], ("D", "del.txt".to_string()));
+        assert_eq!(changes[0].action, "M");
+        assert_eq!(changes[0].path, "src\\main.rs");
+        assert_eq!(changes[1], FileChange { action: "?".into(), path: "新建文档.txt".into() });
+        assert_eq!(changes[2], FileChange { action: "D".into(), path: "del.txt".into() });
+    }
+
+    #[test]
+    fn svn_status_parse_single_line_compat() {
+        // 兼容同行的紧凑写法（部分 svn 版本/工具会输出单行形态）
+        let sample = r#"<status><target path="."><entry path="a.txt"><wc-status item="modified"/></entry></target></status>"#;
+        assert_eq!(parse_svn_status(sample), vec![FileChange { action: "M".into(), path: "a.txt".into() }]);
     }
 
     #[test]
