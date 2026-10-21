@@ -15,6 +15,7 @@ const ui = {
   autoscroll: $("autoscroll"),
   toast: $("toast"),
   sideFoot: $("side-foot"),
+  fontVal: $("font-val"),
 };
 
 const state = {
@@ -116,6 +117,34 @@ $("set-tray").addEventListener("change", (e) => saveSettings({ close_to_tray: e.
 document.querySelectorAll("#theme-seg button").forEach((b) => {
   b.addEventListener("click", () => saveSettings({ theme: b.dataset.t }));
 });
+
+// ---------------- 日志字号 ----------------
+// 与后端 settings.rs 的 LOG_FONT_* 常量保持一致：10~24px，越界回 13
+const LOG_FONT_MIN = 10, LOG_FONT_MAX = 24, LOG_FONT_DEFAULT = 13;
+
+/// 应用字号到 CSS 变量（.log-body 与 .ph-log-body 共用），并显示当前值
+function applyLogFont(size) {
+  const v = clampLogFont(size);
+  document.documentElement.style.setProperty("--log-font", v + "px");
+  ui.fontVal.textContent = v;
+  return v;
+}
+function clampLogFont(v) {
+  v = Number(v);
+  if (!Number.isFinite(v) || v < LOG_FONT_MIN || v > LOG_FONT_MAX) return LOG_FONT_DEFAULT;
+  return Math.round(v);
+}
+function adjustLogFont(delta) {
+  const cur = clampLogFont(state.settings?.log_font_size);
+  const next = Math.min(LOG_FONT_MAX, Math.max(LOG_FONT_MIN, cur + delta));
+  if (next === cur) return; // 已到边界，不请求不提示
+  const applied = applyLogFont(next);
+  saveSettings({ log_font_size: applied }).then((ok) => {
+    if (!ok) applyLogFont(state.settings?.log_font_size); // 保存失败回显后端值
+  });
+}
+$("font-minus").addEventListener("click", () => adjustLogFont(-1));
+$("font-plus").addEventListener("click", () => adjustLogFont(1));
 
 // ---------------- 渲染：侧栏 ----------------
 // 树签名：只有数据真正变化才重建 DOM。轮询每 1.2s 全量重建会让悬停中的
@@ -1417,6 +1446,7 @@ async function init() {
     state.settings = { auto_start: false, notify: true, close_to_tray: true, theme: "dark" };
   }
   applyTheme(state.settings.theme);
+  applyLogFont(state.settings.log_font_size); // 日志字号（settings.json，缺省 13px）
   await refresh();
   // 侧栏左下角版本号（后端返回，与 Cargo.toml 同源）
   invoke("app_version")

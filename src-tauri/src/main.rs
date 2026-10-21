@@ -687,6 +687,7 @@ fn set_settings(
     if s.theme != "dark" && s.theme != "light" {
         s.theme = "dark".into();
     }
+    s.log_font_size = settings::clamp_log_font_size(s.log_font_size);
     {
         let cur = state.settings.lock().unwrap();
         if cur.auto_start != s.auto_start {

@@ -17,6 +17,21 @@ pub struct Settings {
     pub kill_on_exit: bool,
     /// 界面主题：dark | light
     pub theme: String,
+    /// 日志字号（px）：主日志面板与首页日志卡共用，前端按钮调节
+    pub log_font_size: u32,
+}
+
+/// 日志字号合法范围（px）
+pub const LOG_FONT_MIN: u32 = 10;
+pub const LOG_FONT_MAX: u32 = 24;
+pub const LOG_FONT_DEFAULT: u32 = 13;
+
+/// 越界值收敛到合法范围（非法/缺失一律回默认，避免脏数据进 settings.json）
+pub fn clamp_log_font_size(v: u32) -> u32 {
+    if !(LOG_FONT_MIN..=LOG_FONT_MAX).contains(&v) {
+        return LOG_FONT_DEFAULT;
+    }
+    v
 }
 
 impl Default for Settings {
@@ -27,6 +42,7 @@ impl Default for Settings {
             close_to_tray: true,
             kill_on_exit: false,
             theme: "dark".into(),
+            log_font_size: LOG_FONT_DEFAULT,
         }
     }
 }
@@ -114,6 +130,20 @@ mod tests {
         assert!(s.close_to_tray, "默认关闭窗口应最小化到托盘");
         assert!(!s.kill_on_exit, "默认退出不应终止服务（保持「工具退出服务照常运行」的设计）");
         assert_eq!(s.theme, "dark");
+        assert_eq!(s.log_font_size, LOG_FONT_DEFAULT);
+    }
+
+    #[test]
+    fn log_font_size_clamped() {
+        assert_eq!(clamp_log_font_size(0), LOG_FONT_DEFAULT, "0/越界回默认");
+        assert_eq!(clamp_log_font_size(999), LOG_FONT_DEFAULT);
+        assert_eq!(clamp_log_font_size(LOG_FONT_MIN), LOG_FONT_MIN, "边界值保留");
+        assert_eq!(clamp_log_font_size(LOG_FONT_MAX), LOG_FONT_MAX);
+        assert_eq!(clamp_log_font_size(16), 16, "合法值原样通过");
+        // 旧 settings.json 缺字段自动补默认（serde default）
+        let (s, w) = Settings::load(Path::new("Z:/definitely-missing-dir"));
+        assert!(w.is_none());
+        assert_eq!(s.log_font_size, LOG_FONT_DEFAULT);
     }
 
     #[test]
