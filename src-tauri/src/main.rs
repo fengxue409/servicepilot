@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod settings;
+mod updater;
 mod webview_watchdog;
 mod window_state;
 
@@ -709,6 +710,8 @@ fn set_settings(
 }
 
 fn main() {
+    // 上次自更新遗留的 *.exe.old（运行中的 exe 只能改名不能删除，这里收尾）
+    updater::clean_old_exe();
     let data_dir = util::data_dir();
     let store = Store::load(&data_dir);
     if let Some(w) = &store.warning {
@@ -812,7 +815,9 @@ fn main() {
             get_settings,
             set_settings,
             ui_heartbeat,
-            app_version
+            app_version,
+            check_update,
+            perform_update
         ])
         .build(tauri::generate_context!())
         .expect("ServicePilot 管理台运行失败")
@@ -871,6 +876,22 @@ fn ui_heartbeat(state: tauri::State<AppState>) {
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// 检查更新：GitHub Releases 最新版本与当前比较（私有仓库需设置中配 Token）
+#[tauri::command]
+fn check_update(state: tauri::State<AppState>) -> Result<updater::UpdateInfo, String> {
+    let token = state.settings.lock().unwrap().github_token.trim().to_string();
+    updater::check(env!("CARGO_PKG_VERSION"), &token)
+}
+
+/// 执行更新：下载安装包→解压→原地交换→拉起新实例；本进程随后退出
+#[tauri::command]
+fn perform_update(app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<String, String> {
+    let token = state.settings.lock().unwrap().github_token.trim().to_string();
+    let ver = updater::perform(&token, env!("CARGO_PKG_VERSION"))?;
+    app.exit(0);
+    Ok(ver)
 }
 
 /// 系统托盘：左键显示主窗口，右键菜单（打开主界面 / 退出应用）

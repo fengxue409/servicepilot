@@ -19,6 +19,8 @@ pub struct Settings {
     pub theme: String,
     /// 日志字号（px）：主日志面板与首页日志卡共用，前端按钮调节
     pub log_font_size: u32,
+    /// GitHub Token（私有仓库检查更新用，建议只读权限；留空则仅可检测公开仓库）
+    pub github_token: String,
 }
 
 /// 日志字号合法范围（px）
@@ -43,6 +45,7 @@ impl Default for Settings {
             kill_on_exit: false,
             theme: "dark".into(),
             log_font_size: LOG_FONT_DEFAULT,
+            github_token: String::new(),
         }
     }
 }

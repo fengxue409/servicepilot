@@ -77,6 +77,7 @@ function renderSettings() {
   $("set-notify").checked = !!s.notify;
   $("set-killonexit").checked = !!s.kill_on_exit;
   $("set-tray").checked = !!s.close_to_tray;
+  $("set-token").value = s.github_token || "";
   document.querySelectorAll("#theme-seg button").forEach((b) => {
     b.classList.toggle("active", b.dataset.t === s.theme);
   });
@@ -145,6 +146,52 @@ function adjustLogFont(delta) {
 }
 $("font-minus").addEventListener("click", () => adjustLogFont(-1));
 $("font-plus").addEventListener("click", () => adjustLogFont(1));
+
+// ---------------- 检查更新 / 自更新 ----------------
+let latestUpdate = null; // check_update 结果缓存
+
+function setUpdateUI(text, showDoBtn) {
+  $("upd-desc").textContent = text;
+  $("btn-do-update").classList.toggle("hidden", !showDoBtn);
+}
+
+$("set-token").addEventListener("change", (e) => saveSettings({ github_token: e.target.value.trim() }));
+
+$("btn-check-update").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "检查中…";
+  try {
+    latestUpdate = await invoke("check_update");
+    if (latestUpdate.has_update) {
+      setUpdateUI(`发现新版本 v${latestUpdate.latest}（当前 v${latestUpdate.current}），可下载更新`, true);
+    } else {
+      setUpdateUI(`当前版本 v${latestUpdate.current} 已是最新`, false);
+    }
+  } catch (err) {
+    setUpdateUI(`检查失败：${err}`, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "检查更新";
+  }
+});
+
+$("btn-do-update").addEventListener("click", async (e) => {
+  if (!latestUpdate?.has_update) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "下载更新中…";
+  toast("正在下载并更新，完成后应用将自动重启…", false);
+  try {
+    // 更新成功后后端会拉起新实例并退出本进程，这里的 await 可能等不到响应
+    await invoke("perform_update");
+  } catch (err) {
+    // 正常重启路径后端直接退进程，到不了这里；只有失败才会带错误回来
+    toast(`更新失败: ${err}`, true);
+    btn.disabled = false;
+    btn.textContent = "下载并更新";
+  }
+});
 
 // ---------------- 渲染：侧栏 ----------------
 // 树签名：只有数据真正变化才重建 DOM。轮询每 1.2s 全量重建会让悬停中的
@@ -1450,7 +1497,10 @@ async function init() {
   await refresh();
   // 侧栏左下角版本号（后端返回，与 Cargo.toml 同源）
   invoke("app_version")
-    .then((v) => (ui.sideFoot.textContent = `ServicePilot v${v}`))
+    .then((v) => {
+      ui.sideFoot.textContent = `ServicePilot v${v}`;
+      $("upd-cur").textContent = `v${v}`;
+    })
     .catch(() => {});
   // 默认显示首页：有项目则打开第一个项目的首页，否则回退服务视图
   if (state.projects.length > 0) {
@@ -1461,6 +1511,12 @@ async function init() {
   setInterval(refresh, 1200);
   setInterval(pollLog, 500);
   setupWebViewWatchdog();
+  // 启动静默检查更新：配置了 Token 且有新版本时提示一次（失败静默）
+  invoke("check_update")
+    .then((u) => {
+      if (u.has_update) toast(`发现新版本 v${u.latest}，可在「设置 → 软件更新」中升级`, false);
+    })
+    .catch(() => {});
 }
 
 // ---------------- WebView2 挂死自愈 ----------------

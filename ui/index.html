@@ -264,6 +264,23 @@
             <button type="button" data-t="light">亮色</button>
           </div>
         </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">GitHub Token</div>
+            <div class="set-desc">私有仓库检查更新用（建议只读权限的细粒度 Token），留空则仅可检测公开仓库</div>
+          </div>
+          <input type="password" id="set-token" class="upd-token" placeholder="ghp_…" autocomplete="off" />
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">软件更新</div>
+            <div class="set-desc" id="upd-desc">当前版本 <span id="upd-cur"></span>，点击「检查更新」获取最新版本</div>
+          </div>
+          <div class="upd-actions">
+            <button class="btn btn-ghost btn-sm" id="btn-check-update">检查更新</button>
+            <button class="btn btn-green btn-sm hidden" id="btn-do-update">下载并更新</button>
+          </div>
+        </div>
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" data-close>关闭</button>

@@ -765,3 +765,15 @@ body {
   text-align: center;
   user-select: none;
 }
+
+/* 设置：GitHub Token 与更新区块 */
+.upd-token {
+  width: 170px;
+  padding: 6px 8px;
+  font-size: 12px;
+  background: var(--input-bg, rgba(128,128,128,0.12));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+}
+.upd-actions { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
