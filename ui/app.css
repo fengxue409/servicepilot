@@ -728,6 +728,7 @@ body {
   font-family: var(--mono);
   font-size: var(--log-font, 13px);
   overflow-wrap: anywhere;
+  user-select: text; /* body 全局禁选，日志内容必须可选可复制（含放大态） */
 }
 
 /* 卡片放大（遮罩全屏展示，还原回原位） */
