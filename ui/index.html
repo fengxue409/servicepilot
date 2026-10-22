@@ -59,6 +59,7 @@
           <div class="ph-card">
             <div class="ph-card-head"><span>待提交变更</span>
               <span class="ph-sel-count" id="ph-sel-count" hidden></span>
+              <button class="btn btn-ghost btn-sm" id="btn-chg-view" title="切换 列表 / 树形 目录视图（勾选状态保留）">树形</button>
               <button class="btn btn-ghost btn-sm" id="btn-ig-edit" title="查看 / 编辑忽略规则文件（右键文件行也可快速排除）">忽略规则</button>
               <button class="btn btn-ghost btn-sm" id="ph-status-refresh" title="重新加载变更列表">刷新</button>
               <button class="btn btn-ghost btn-sm" data-zoom title="放大 / 还原（Esc 也可还原）">⛶</button>
@@ -304,10 +305,8 @@
     </div>
   </div>
 
-  <!-- 待提交变更行右键菜单：快速排除 -->
-  <div id="ig-menu" class="ctx-menu hidden">
-    <div class="ctx-item" id="ctx-ig-exclude"><span class="ico">✕</span>排除此文件</div>
-  </div>
+  <!-- 待提交变更行右键菜单：按需动态生成（精确 / 同名 / 同类型 / 所在目录） -->
+  <div id="ig-menu" class="ctx-menu hidden"></div>
 
   <script src="log-collapse.js"></script>
   <script src="log-level.js"></script>

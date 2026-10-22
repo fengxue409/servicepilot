@@ -693,12 +693,12 @@ async fn vcs_ignore_save(
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
-/// 右键「排除此文件」：把路径追加进忽略文件并立即生效
+/// 右键「排除此文件」：把规则（精确/模糊均可，前端构造）追加进忽略文件并立即生效
 #[tauri::command]
 async fn vcs_ignore_exclude(
     state: tauri::State<'_, AppState>,
     proj: String,
-    path: String,
+    pattern: String,
 ) -> Result<String, String> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -707,9 +707,9 @@ async fn vcs_ignore_exclude(
             vcs_dir_of(&store, &proj)?
         };
         let file = servicepilot::vcs::ignore_file_name(&vcs)?.to_string();
-        let added = servicepilot::vcs::append_ignore(std::path::Path::new(&dir), &vcs, &path)?;
+        let added = servicepilot::vcs::append_ignore(std::path::Path::new(&dir), &vcs, &pattern)?;
         Ok(if added {
-            format!("已加入 {file}：/{path}")
+            format!("已加入 {file}：{pattern}")
         } else {
             "该规则已存在，无需重复添加".to_string()
         })

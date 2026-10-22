@@ -26,6 +26,8 @@ const state = {
   projectHome: null,   // 首页当前项目 id
   phInfo: null,        // 首页当前项目的绑定信息（workdir/vcs）
   phSel: new Set(),    // 首页待提交变更勾选的路径
+  phChanges: [],       // 首页待提交变更原始列表（视图切换重渲染用）
+  chgView: "list",     // 待提交变更视图：list=平铺列表 | tree=树形目录
   logOffset: 0,
   treeSig: null,          // 侧栏树数据签名（未变化则跳过重建，防悬停闪烁）
   actionLock: false,
@@ -920,39 +922,126 @@ async function loadPhChanges(pid) {
       return;
     }
     const changes = await invoke("vcs_status", { proj: pid });
-    body.innerHTML = "";
-    if (!changes.length) {
-      body.appendChild(phEmpty("工作区干净，没有待提交的变更"));
-      updatePhCommitBar();
-      return;
-    }
-    for (const f of changes) {
-      const row = document.createElement("div");
-      row.className = "commit-file";
-      row.dataset.path = f.path; // 右键排除用
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.className = "ph-chk";
-      cb.dataset.path = f.path;
-      cb.checked = false;
-      // SVN 未纳管/外部/丢失文件无法直接提交，禁勾选并说明
-      const svnUncommittable = info.vcs === "svn" && ["?", "!", "X", "~"].includes(f.action);
-      cb.disabled = svnUncommittable;
-      if (svnUncommittable) cb.title = "该文件 SVN 无法直接提交（未纳管等），需先 svn add 或处理";
-      cb.addEventListener("change", () => onPhCheckChange(cb));
-      row.appendChild(cb);
-      row.innerHTML += `<span class="chg-act ${chgActCls(f.action)}"></span><span class="chg-path"></span>`;
-      row.querySelector(".chg-act").textContent = f.action;
-      row.querySelector(".chg-path").textContent = f.path;
-      body.appendChild(row);
-    }
+    state.phChanges = changes; // 缓存供视图切换重渲染
+    renderPhChanges();
     updatePhCommitBar();
   } catch (e) {
+    const body = $("ph-changes");
     body.innerHTML = "";
     body.appendChild(phEmpty(String(e)));
     updatePhCommitBar();
   }
 }
+
+// ---------------- 待提交变更渲染（列表 / 树形双视图） ----------------
+const chgCollapse = new Map(); // 树形视图的目录折叠状态：dirPath -> true
+
+/// 构建单行（文件或目录）：复选框勾选状态与 phSel 联动
+function chgRow(path, label, action, vcs, isDir) {
+  const row = document.createElement("div");
+  row.className = "commit-file" + (isDir ? " chg-dir" : "");
+  row.dataset.path = path; // 右键排除用
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.className = "ph-chk";
+  cb.dataset.path = path;
+  cb.checked = state.phSel.has(path);
+  // SVN 未纳管/外部/丢失文件无法直接提交，禁勾选并说明
+  const svnUncommittable = vcs === "svn" && ["?", "!", "X", "~"].includes(action);
+  cb.disabled = svnUncommittable;
+  if (svnUncommittable) cb.title = "该条目 SVN 无法直接提交（未纳管等），需先 svn add 或处理";
+  cb.addEventListener("change", () => onPhCheckChange(cb));
+  row.appendChild(cb);
+  const act = action || " ";
+  row.innerHTML += `<span class="chg-act ${chgActCls(act)}"></span><span class="chg-path"></span>`;
+  if (isDir) row.querySelector(".chg-act").className = "chg-act"; // 目录行是折叠箭头，用中性色
+  row.querySelector(".chg-act").textContent = isDir ? "▸" : act;
+  row.querySelector(".chg-path").textContent = label;
+  return row;
+}
+
+function renderPhChanges() {
+  const body = $("ph-changes");
+  const vcs = state.phInfo?.vcs;
+  body.innerHTML = "";
+  if (!state.phChanges.length) {
+    body.appendChild(phEmpty("工作区干净，没有待提交的变更"));
+    updatePhCommitBar();
+    return;
+  }
+  if (state.chgView === "tree") {
+    renderChgTree(body, buildChgTree(state.phChanges), "", vcs);
+  } else {
+    for (const f of state.phChanges) body.appendChild(chgRow(f.path, f.path, f.action, vcs, false));
+  }
+  updatePhCommitBar();
+}
+
+/// 变更路径 → 目录树：{dirs: Map(name, node), files: [{name, path, action}]}
+function buildChgTree(changes) {
+  const root = { dirs: new Map(), files: [] };
+  for (const f of changes) {
+    const parts = f.path.replace(/\\/g, "/").split("/");
+    let node = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      if (!node.dirs.has(seg)) node.dirs.set(seg, { dirs: new Map(), files: [] });
+      node = node.dirs.get(seg);
+    }
+    node.files.push({ name: parts[parts.length - 1], path: f.path, action: f.action });
+  }
+  return root;
+}
+
+/// 收集子树内全部文件路径（目录勾选批量选中/取消用）
+function collectChgPaths(node, out) {
+  for (const f of node.files) out.push(f.path);
+  for (const d of node.dirs.values()) collectChgPaths(d, out);
+  return out;
+}
+
+function renderChgTree(container, node, prefix, vcs) {
+  for (const [name, sub] of [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const dirPath = prefix ? `${prefix}/${name}` : name;
+    const all = collectChgPaths(sub, []);
+    const selected = all.filter((p) => state.phSel.has(p)).length;
+    const row = chgRow(dirPath, name + "/", "", vcs, true);
+    const cb = row.querySelector(".ph-chk");
+    cb.checked = selected === all.length;
+    cb.indeterminate = selected > 0 && selected < all.length;
+    // 目录勾选 = 批量选中/取消其下全部文件（含子目录）
+    cb.addEventListener("change", () => {
+      for (const p of all) {
+        if (cb.checked) state.phSel.add(p);
+        else state.phSel.delete(p);
+      }
+      renderPhChanges(); // 子项复选框状态同步（折叠态也一致）
+    });
+    // 状态徽标列显示折叠箭头；整行点击折叠/展开（勾选框除外）
+    row.querySelector(".chg-act").textContent = chgCollapse.get(dirPath) ? "▸" : "▾";
+    row.addEventListener("click", (e) => {
+      if (e.target.closest(".ph-chk")) return;
+      chgCollapse.set(dirPath, !chgCollapse.get(dirPath));
+      renderPhChanges();
+    });
+    container.appendChild(row);
+    const kids = document.createElement("div");
+    kids.style.paddingLeft = "16px";
+    if (chgCollapse.get(dirPath)) kids.hidden = true;
+    renderChgTree(kids, sub, dirPath, vcs);
+    container.appendChild(kids);
+  }
+  for (const f of [...node.files].sort((a, b) => a.name.localeCompare(b.name))) {
+    container.appendChild(chgRow(f.path, f.name, f.action, vcs, false));
+  }
+}
+
+$("btn-chg-view").addEventListener("click", (e) => {
+  state.chgView = state.chgView === "tree" ? "list" : "tree";
+  e.currentTarget.textContent = state.chgView === "tree" ? "列表" : "树形";
+  e.currentTarget.title = `当前：${state.chgView === "tree" ? "树形目录" : "平铺列表"}视图，点击切换（勾选状态保留）`;
+  renderPhChanges(); // 勾选状态保留：复选框从 phSel 回显
+});
 
 $("ph-log-refresh").addEventListener("click", () => state.projectHome && loadPhCommits(state.projectHome));
 $("ph-status-refresh").addEventListener("click", () => state.projectHome && loadPhChanges(state.projectHome));
@@ -985,34 +1074,63 @@ $("btn-ig-save").addEventListener("click", async () => {
   }
 });
 
-// 右键变更行 → 排除菜单（记录目标路径；放大态同一 DOM，同样可用）
+// 右键变更行 → 排除菜单（按需生成：精确 / 同名 / 同扩展名 / 所在目录）
 let igMenuPath = null;
 function closeIgMenu() {
   $("ig-menu").classList.add("hidden");
   igMenuPath = null;
 }
-$("ph-changes").addEventListener("contextmenu", (e) => {
-  const row = e.target.closest(".commit-file");
-  if (!row || !row.dataset.path) return;
-  e.preventDefault();
-  igMenuPath = row.dataset.path;
+function showIgMenu(e, path) {
+  igMenuPath = path;
+  const norm = path.replace(/\\/g, "/");
+  const segs = norm.split("/");
+  const base = segs[segs.length - 1];
+  const items = [["✕", `排除此文件（精确）`, "/" + norm]];
+  if (segs.length > 1) {
+    items.push(["≡", `排除同名「${base}」（任意层级）`, base]);
+  }
+  const dot = base.lastIndexOf(".");
+  if (dot > 0) {
+    items.push(["*", `排除 *.${base.slice(dot + 1)}（全部同类型）`, "*." + base.slice(dot + 1)]);
+  }
+  if (segs.length > 1) {
+    const parent = segs.slice(0, -1).join("/");
+    items.push(["▸", `排除所在目录 ${parent}/（其下全部）`, "/" + parent + "/"]);
+  }
   const menu = $("ig-menu");
+  menu.innerHTML = "";
+  for (const [ico, label, pattern] of items) {
+    const it = document.createElement("div");
+    it.className = "ctx-item";
+    it.innerHTML = `<span class="ico">${ico}</span><span class="ig-label"></span>`;
+    it.querySelector(".ig-label").textContent = label;
+    it.addEventListener("click", () => {
+      closeIgMenu();
+      excludeByPattern(pattern);
+    });
+    menu.appendChild(it);
+  }
   menu.classList.remove("hidden");
   // 贴光标并收在视口内
   const mw = menu.offsetWidth, mh = menu.offsetHeight;
   menu.style.left = Math.min(e.clientX, innerWidth - mw - 8) + "px";
   menu.style.top = Math.min(e.clientY, innerHeight - mh - 8) + "px";
-});
-$("ctx-ig-exclude").addEventListener("click", async () => {
-  if (!igMenuPath || !state.projectHome) return closeIgMenu();
-  const path = igMenuPath;
-  closeIgMenu();
+}
+async function excludeByPattern(pattern) {
+  if (!state.projectHome) return;
   try {
-    toast(await invoke("vcs_ignore_exclude", { proj: state.projectHome, path }), false);
-    loadPhChanges(state.projectHome); // 立即生效：该条目从列表消失
+    toast(await invoke("vcs_ignore_exclude", { proj: state.projectHome, pattern }), false);
+    loadPhChanges(state.projectHome); // 立即生效：命中条目从列表消失
   } catch (e) {
     toast(String(e), true);
   }
+}
+
+$("ph-changes").addEventListener("contextmenu", (e) => {
+  const row = e.target.closest(".commit-file");
+  if (!row || !row.dataset.path) return;
+  e.preventDefault();
+  showIgMenu(e, row.dataset.path);
 });
 
 // ---------------- 项目首页：每服务一张日志卡（含启动/停止/重启） ----------------

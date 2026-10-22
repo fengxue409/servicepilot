@@ -461,23 +461,17 @@ pub fn write_ignore(workdir: &Path, vcs: &str, content: &str) -> Result<(), Stri
     std::fs::write(workdir.join(name), content).map_err(|e| format!("写入 {name} 失败: {e}"))
 }
 
-/// 追加一条排除规则（行首 / 锚定根：文件命中自身，目录连其下内容一起忽略）。
+/// 追加一条忽略规则（原样写入一行，可含通配/锚定/目录斜杠）。
 /// 相同规则已存在时不重复写入；返回是否真的写入了。
-/// 路径必须相对工作区且不含 ..（防越界写入）。
-pub fn append_ignore(workdir: &Path, vcs: &str, rel_path: &str) -> Result<bool, String> {
+/// 规则校验：拒绝空行、含 `..` 段（防路径穿越）与盘符 `:`；其余交由用户语义。
+pub fn append_ignore(workdir: &Path, vcs: &str, pattern: &str) -> Result<bool, String> {
     let name = ignore_file_name(vcs)?;
-    let rel = rel_path.replace('\\', "/");
-    let rel = rel.trim().to_string();
-    // 必须是相对工作区的路径：拒绝绝对路径（POSIX 开头 / 或 Windows 盘符）与 .. 越界
-    if rel.is_empty() || rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|seg| seg == "..")
-    {
-        return Err(format!("路径不合法，拒绝加入忽略规则: {rel_path}"));
+    let pat = pattern.replace('\\', "/");
+    let pat = pat.trim().to_string();
+    if pat.is_empty() || pat.split('/').any(|seg| seg == "..") || pat.contains(':') {
+        return Err(format!("规则不合法，拒绝加入忽略文件: {pattern}"));
     }
-    let rel = rel.trim_matches('/').to_string();
-    if rel.is_empty() {
-        return Err(format!("路径不合法，拒绝加入忽略规则: {rel_path}"));
-    }
-    let rule = format!("/{rel}");
+    let rule = pat;
     let fpath = workdir.join(name);
     let mut content = std::fs::read_to_string(&fpath).unwrap_or_default();
     if content.lines().any(|l| l.trim() == rule) {
@@ -758,19 +752,28 @@ mod tests {
         let p = Path::new(&dir);
         // 文件不存在 → 空内容
         assert_eq!(read_ignore(p, "svn").unwrap(), "");
-        // 追加：写入 /a/b.txt；目录形态也用同一锚定写法
-        assert!(append_ignore(p, "svn", "a\\b.txt").unwrap(), "首次追加应写入");
-        assert!(!append_ignore(p, "svn", "a/b.txt").unwrap(), "重复规则不重复写");
+        // 追加：调用方负责模式形态（精确建议带行首 / 锚定）
+        assert!(append_ignore(p, "svn", "/a\\b.txt").unwrap(), "首次追加应写入");
+        assert!(!append_ignore(p, "svn", "/a/b.txt").unwrap(), "重复规则不重复写");
         assert!(append_ignore(p, "svn", "node_modules").unwrap());
         let content = read_ignore(p, "svn").unwrap();
-        assert_eq!(content, "/a/b.txt\n/node_modules\n");
+        assert_eq!(content, "/a/b.txt\nnode_modules\n");
         // 生效验证：path_ignored 命中追加的规则（含其下内容）
         let pats = load_ignore_patterns(p);
         assert!(path_ignored("a/b.txt", &pats));
         assert!(path_ignored("node_modules/x.js", &pats));
-        // 防越界：绝对路径与 .. 拒绝
-        assert!(append_ignore(p, "svn", "/abs/path").is_err());
+        // 防越界：.. 段与盘符拒绝；锚定 / 开头是合法规则（精确路径形态）
         assert!(append_ignore(p, "svn", "a/../../etc").is_err());
+        assert!(append_ignore(p, "svn", "D:/x").is_err());
+        assert!(append_ignore(p, "svn", "/abs/path").unwrap(), "锚定精确路径合法");
+        // 模糊模式原样写入并生效
+        assert!(append_ignore(p, "svn", "*.tmp").unwrap());
+        assert!(append_ignore(p, "svn", "node_modules/").unwrap());
+        assert!(append_ignore(p, "svn", "**/tmp").unwrap());
+        let pats = load_ignore_patterns(p);
+        assert!(path_ignored("x/y.tmp", &pats));
+        assert!(path_ignored("node_modules/z.js", &pats));
+        assert!(path_ignored("a/b/tmp/c", &pats));
         // 文件名按 vcs 区分
         assert_eq!(ignore_file_name("git").unwrap(), ".gitignore");
         assert!(append_ignore(p, "git", "c.log").unwrap());
