@@ -59,6 +59,7 @@
           <div class="ph-card">
             <div class="ph-card-head"><span>待提交变更</span>
               <span class="ph-sel-count" id="ph-sel-count" hidden></span>
+              <button class="btn btn-ghost btn-sm" id="btn-ig-edit" title="查看 / 编辑忽略规则文件（右键文件行也可快速排除）">忽略规则</button>
               <button class="btn btn-ghost btn-sm" id="ph-status-refresh" title="重新加载变更列表">刷新</button>
               <button class="btn btn-ghost btn-sm" data-zoom title="放大 / 还原（Esc 也可还原）">⛶</button>
             </div>
@@ -286,6 +287,26 @@
         <button class="btn btn-ghost" data-close>关闭</button>
       </div>
     </div>
+  </div>
+
+  <!-- 忽略规则编辑弹窗（SVN=.svnignore / Git=.gitignore，保存即生效） -->
+  <div class="overlay hidden" id="modal-ignore">
+    <div class="modal">
+      <div class="modal-title">忽略规则 <span class="vcs-badge" id="ig-file"></span></div>
+      <div class="modal-body">
+        <div class="ig-hint">每行一条规则：`*.log` 通配、`node_modules/` 仅目录、`/build` 锚定根、`#` 注释；只影响「未纳管（?）」条目，已纳管改动始终显示。保存后立即生效。</div>
+        <textarea id="ig-text" spellcheck="false" rows="16"></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close>取消</button>
+        <button class="btn btn-primary" id="btn-ig-save">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 待提交变更行右键菜单：快速排除 -->
+  <div id="ig-menu" class="ctx-menu hidden">
+    <div class="ctx-item" id="ctx-ig-exclude"><span class="ico">✕</span>排除此文件</div>
   </div>
 
   <script src="log-collapse.js"></script>

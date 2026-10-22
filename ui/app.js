@@ -356,9 +356,14 @@ $("proj-menu").addEventListener("click", (e) => {
 // 其他位置左键 / 右键 → 关闭两个菜单（右键落在菜单本体或可弹出来源上时保留）
 document.addEventListener("click", (e) => {
   if (!e.target.closest("#proj-menu") && !e.target.closest("#svc-menu")) closeAllMenus();
+  if (!e.target.closest("#ig-menu")) closeIgMenu();
 });
 document.addEventListener("contextmenu", (e) => {
   if (!e.target.closest(".proj-head") && !e.target.closest(".svc-row")) closeAllMenus();
+  if (!e.target.closest(".commit-file")) closeIgMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeIgMenu();
 });
 window.addEventListener("blur", closeAllMenus);
 
@@ -924,6 +929,7 @@ async function loadPhChanges(pid) {
     for (const f of changes) {
       const row = document.createElement("div");
       row.className = "commit-file";
+      row.dataset.path = f.path; // 右键排除用
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.className = "ph-chk";
@@ -950,6 +956,64 @@ async function loadPhChanges(pid) {
 
 $("ph-log-refresh").addEventListener("click", () => state.projectHome && loadPhCommits(state.projectHome));
 $("ph-status-refresh").addEventListener("click", () => state.projectHome && loadPhChanges(state.projectHome));
+
+// ---------------- 忽略规则：在线编辑 + 右键快速排除 ----------------
+let igProj = null; // 编辑器当前针对的项目
+
+$("btn-ig-edit").addEventListener("click", async () => {
+  if (!state.projectHome) return;
+  try {
+    const dto = await invoke("vcs_ignore_read", { proj: state.projectHome });
+    igProj = dto.proj;
+    $("ig-file").textContent = dto.file;
+    $("ig-text").value = dto.content;
+    openModal("modal-ignore");
+  } catch (e) {
+    toast(String(e), true);
+  }
+});
+
+$("btn-ig-save").addEventListener("click", async () => {
+  if (!igProj) return;
+  try {
+    await invoke("vcs_ignore_save", { proj: igProj, content: $("ig-text").value });
+    closeModal("modal-ignore");
+    toast("忽略规则已保存并生效", false);
+    loadPhChanges(igProj); // 立即按新规则刷新列表
+  } catch (e) {
+    toast(`保存失败: ${e}`, true);
+  }
+});
+
+// 右键变更行 → 排除菜单（记录目标路径；放大态同一 DOM，同样可用）
+let igMenuPath = null;
+function closeIgMenu() {
+  $("ig-menu").classList.add("hidden");
+  igMenuPath = null;
+}
+$("ph-changes").addEventListener("contextmenu", (e) => {
+  const row = e.target.closest(".commit-file");
+  if (!row || !row.dataset.path) return;
+  e.preventDefault();
+  igMenuPath = row.dataset.path;
+  const menu = $("ig-menu");
+  menu.classList.remove("hidden");
+  // 贴光标并收在视口内
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  menu.style.left = Math.min(e.clientX, innerWidth - mw - 8) + "px";
+  menu.style.top = Math.min(e.clientY, innerHeight - mh - 8) + "px";
+});
+$("ctx-ig-exclude").addEventListener("click", async () => {
+  if (!igMenuPath || !state.projectHome) return closeIgMenu();
+  const path = igMenuPath;
+  closeIgMenu();
+  try {
+    toast(await invoke("vcs_ignore_exclude", { proj: state.projectHome, path }), false);
+    loadPhChanges(state.projectHome); // 立即生效：该条目从列表消失
+  } catch (e) {
+    toast(String(e), true);
+  }
+});
 
 // ---------------- 项目首页：每服务一张日志卡（含启动/停止/重启） ----------------
 function phLogCard(key) {

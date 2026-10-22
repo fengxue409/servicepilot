@@ -626,20 +626,93 @@ async fn vcs_log(state: tauri::State<'_, AppState>, proj: String, limit: Option<
 }
 
 /// 待提交（未提交）变更列表。两种 VCS 行为一致。
+/// 解析项目绑定的工作目录与 VCS 类型（vcs_* 命令共用）
+fn vcs_dir_of(store: &Store, proj: &str) -> Result<(String, String), String> {
+    let p = store.find_project(proj).ok_or_else(|| format!("未找到项目 \"{}\"", proj))?;
+    match (&p.workdir, p.workdir.as_deref().and_then(|d| servicepilot::vcs::detect(std::path::Path::new(d)))) {
+        (Some(d), Some(v)) => Ok((d.clone(), v.to_string())),
+        (Some(_), None) => Err("工作目录未检测到 Git/SVN 仓库（.git 或 .svn）".to_string()),
+        (None, _) => Err("项目未绑定工作空间，请先在「编辑项目」中绑定".to_string()),
+    }
+}
+
 #[tauri::command]
 async fn vcs_status(state: tauri::State<'_, AppState>, proj: String) -> Result<Vec<servicepilot::vcs::FileChange>, String> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (dir, vcs) = {
             let store = store.lock().unwrap();
-            let p = store.find_project(&proj).ok_or_else(|| format!("未找到项目 \"{}\"", proj))?;
-            match (&p.workdir, p.workdir.as_deref().and_then(|d| servicepilot::vcs::detect(std::path::Path::new(d)))) {
-                (Some(d), Some(v)) => (d.clone(), v.to_string()),
-                (Some(_), None) => return Err("工作目录未检测到 Git/SVN 仓库（.git 或 .svn）".to_string()),
-                (None, _) => return Err("项目未绑定工作空间，请先在「编辑项目」中绑定".to_string()),
-            }
+            vcs_dir_of(&store, &proj)?
         };
         servicepilot::vcs::status(std::path::Path::new(&dir), &vcs)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 忽略文件在线编辑：读取（文件不存在返回空内容）
+#[derive(Serialize)]
+struct VcsIgnoreDto {
+    proj: String,
+    file: String,
+    content: String,
+}
+
+#[tauri::command]
+async fn vcs_ignore_read(state: tauri::State<'_, AppState>, proj: String) -> Result<VcsIgnoreDto, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        let file = servicepilot::vcs::ignore_file_name(&vcs)?.to_string();
+        let content = servicepilot::vcs::read_ignore(std::path::Path::new(&dir), &vcs)?;
+        Ok(VcsIgnoreDto { proj, file, content })
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 忽略文件在线编辑：保存（写入后规则在下一次加载变更列表时自动生效）
+#[tauri::command]
+async fn vcs_ignore_save(
+    state: tauri::State<'_, AppState>,
+    proj: String,
+    content: String,
+) -> Result<(), String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        servicepilot::vcs::write_ignore(std::path::Path::new(&dir), &vcs, &content)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 右键「排除此文件」：把路径追加进忽略文件并立即生效
+#[tauri::command]
+async fn vcs_ignore_exclude(
+    state: tauri::State<'_, AppState>,
+    proj: String,
+    path: String,
+) -> Result<String, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        let file = servicepilot::vcs::ignore_file_name(&vcs)?.to_string();
+        let added = servicepilot::vcs::append_ignore(std::path::Path::new(&dir), &vcs, &path)?;
+        Ok(if added {
+            format!("已加入 {file}：/{path}")
+        } else {
+            "该规则已存在，无需重复添加".to_string()
+        })
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -817,7 +890,10 @@ fn main() {
             ui_heartbeat,
             app_version,
             check_update,
-            perform_update
+            perform_update,
+            vcs_ignore_read,
+            vcs_ignore_save,
+            vcs_ignore_exclude
         ])
         .build(tauri::generate_context!())
         .expect("ServicePilot 管理台运行失败")

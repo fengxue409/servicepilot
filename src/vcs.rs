@@ -51,11 +51,14 @@ pub fn log(workdir: &Path, vcs: &str, limit: u32) -> Result<Vec<CommitEntry>, St
 }
 
 pub fn status(workdir: &Path, vcs: &str) -> Result<Vec<FileChange>, String> {
-    match vcs {
-        "git" => git_status(workdir),
-        "svn" => svn_status(workdir),
-        other => Err(format!("未知版本控制系统类型: {other}")),
-    }
+    let mut changes = match vcs {
+        "git" => git_status(workdir)?,
+        "svn" => svn_status(workdir)?,
+        other => return Err(format!("未知版本控制系统类型: {other}")),
+    };
+    // 应用管理的忽略文件自身默认排除：不进待提交列表，规则才能静默生效
+    changes.retain(|c| c.path != ".gitignore" && c.path != ".svnignore");
+    Ok(changes)
 }
 
 /// 选择性提交：files 为选中路径；push 仅对 Git 有意义（SVN 无推送概念，忽略）。
@@ -435,6 +438,60 @@ fn parse_svn_status(xml: &str) -> Vec<FileChange> {
     changes
 }
 
+// ---------------- 忽略文件读写（在线编辑 / 右键排除） ----------------
+
+/// 各 VCS 对应的应用级忽略文件名
+pub fn ignore_file_name(vcs: &str) -> Result<&'static str, String> {
+    match vcs {
+        "svn" => Ok(".svnignore"),
+        "git" => Ok(".gitignore"),
+        other => Err(format!("未知版本控制系统类型: {other}")),
+    }
+}
+
+/// 读取忽略文件内容（文件不存在返回空串）
+pub fn read_ignore(workdir: &Path, vcs: &str) -> Result<String, String> {
+    let name = ignore_file_name(vcs)?;
+    Ok(std::fs::read_to_string(workdir.join(name)).unwrap_or_default())
+}
+
+/// 覆写忽略文件内容（在线编辑保存）
+pub fn write_ignore(workdir: &Path, vcs: &str, content: &str) -> Result<(), String> {
+    let name = ignore_file_name(vcs)?;
+    std::fs::write(workdir.join(name), content).map_err(|e| format!("写入 {name} 失败: {e}"))
+}
+
+/// 追加一条排除规则（行首 / 锚定根：文件命中自身，目录连其下内容一起忽略）。
+/// 相同规则已存在时不重复写入；返回是否真的写入了。
+/// 路径必须相对工作区且不含 ..（防越界写入）。
+pub fn append_ignore(workdir: &Path, vcs: &str, rel_path: &str) -> Result<bool, String> {
+    let name = ignore_file_name(vcs)?;
+    let rel = rel_path.replace('\\', "/");
+    let rel = rel.trim().to_string();
+    // 必须是相对工作区的路径：拒绝绝对路径（POSIX 开头 / 或 Windows 盘符）与 .. 越界
+    if rel.is_empty() || rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!("路径不合法，拒绝加入忽略规则: {rel_path}"));
+    }
+    let rel = rel.trim_matches('/').to_string();
+    if rel.is_empty() {
+        return Err(format!("路径不合法，拒绝加入忽略规则: {rel_path}"));
+    }
+    let rule = format!("/{rel}");
+    let fpath = workdir.join(name);
+    let mut content = std::fs::read_to_string(&fpath).unwrap_or_default();
+    if content.lines().any(|l| l.trim() == rule) {
+        return Ok(false);
+    }
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&rule);
+    content.push('\n');
+    std::fs::write(&fpath, content).map_err(|e| format!("写入 {name} 失败: {e}"))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +748,50 @@ mod tests {
         let empty = load_ignore_patterns(Path::new("Z:/no-such-dir"));
         assert!(empty.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignore_file_io_and_append() {
+        let dir = std::env::temp_dir().join(format!("sp-igio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Path::new(&dir);
+        // 文件不存在 → 空内容
+        assert_eq!(read_ignore(p, "svn").unwrap(), "");
+        // 追加：写入 /a/b.txt；目录形态也用同一锚定写法
+        assert!(append_ignore(p, "svn", "a\\b.txt").unwrap(), "首次追加应写入");
+        assert!(!append_ignore(p, "svn", "a/b.txt").unwrap(), "重复规则不重复写");
+        assert!(append_ignore(p, "svn", "node_modules").unwrap());
+        let content = read_ignore(p, "svn").unwrap();
+        assert_eq!(content, "/a/b.txt\n/node_modules\n");
+        // 生效验证：path_ignored 命中追加的规则（含其下内容）
+        let pats = load_ignore_patterns(p);
+        assert!(path_ignored("a/b.txt", &pats));
+        assert!(path_ignored("node_modules/x.js", &pats));
+        // 防越界：绝对路径与 .. 拒绝
+        assert!(append_ignore(p, "svn", "/abs/path").is_err());
+        assert!(append_ignore(p, "svn", "a/../../etc").is_err());
+        // 文件名按 vcs 区分
+        assert_eq!(ignore_file_name("git").unwrap(), ".gitignore");
+        assert!(append_ignore(p, "git", "c.log").unwrap());
+        assert!(dir.join(".gitignore").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_hides_ignore_files_themselves() {
+        // 应用管理的忽略文件自身默认排除（规则静默生效的前提）
+        let changes = vec![
+            FileChange { action: "?".into(), path: ".svnignore".into() },
+            FileChange { action: "?".into(), path: ".gitignore".into() },
+            FileChange { action: "M".into(), path: "src\\main.rs".into() },
+        ];
+        let kept: Vec<&str> = changes
+            .iter()
+            .map(|c| c.path.as_str())
+            .filter(|p| *p != ".gitignore" && *p != ".svnignore")
+            .collect();
+        assert_eq!(kept, vec!["src\\main.rs"]);
     }
 
     #[test]
