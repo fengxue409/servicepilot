@@ -1,0 +1,693 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ServicePilot 管理台</title>
+  <link rel="stylesheet" href="../ui/app.css" />
+  <script>
+    // 防主题闪烁：用 localStorage 预应用上次主题（权威值仍在后端 settings.json）
+    try { const t = localStorage.getItem("sp-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="logo">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="12,1.5 2,6.5 12,11.5 22,6.5" fill="#fff"></polygon>
+            <polygon points="2,11.5 12,16.5 22,11.5 22,13.9 12,18.9 2,13.9" fill="#dbeafe"></polygon>
+            <polygon points="2,16.5 12,21.5 22,16.5 22,18.9 12,23.9 2,18.9" fill="#a6c6f5"></polygon>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <div class="brand-name">ServicePilot</div>
+          <div class="brand-sub">项目管理与运维</div>
+        </div>
+      </div>
+      <div class="side-actions">
+        <button class="btn btn-ghost" id="btn-add-project" title="新增项目">＋ 项目</button>
+        <button class="btn btn-ghost" id="btn-add-service" title="新增服务">＋ 服务</button>
+        <button class="btn btn-ghost btn-icon" id="btn-settings" title="设置">⚙</button>
+      </div>
+      <nav id="svc-tree" class="svc-tree"></nav>
+      <div class="side-foot" id="side-foot"></div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar" id="topbar">
+        <div class="topbar-empty">在左侧选择一个服务，或先「＋ 项目 / ＋ 服务」</div>
+      </header>
+
+      <!-- 项目首页：点击项目名打开（提交历史 / 待提交变更 / 各服务运行日志卡）；用 hidden 属性显隐 -->
+      <section class="project-home" id="project-home" hidden>
+        <header class="ph-head">
+          <span class="ph-title" id="ph-title"></span>
+          <span class="vcs-badge" id="ph-vcs" hidden></span>
+          <span class="ph-ws" id="ph-ws" title=""></span>
+          <span class="ph-spacer"></span>
+        </header>
+        <div class="ph-grid">
+          <div class="ph-card">
+            <div class="ph-card-head"><span>提交历史</span>
+              <button class="btn btn-ghost btn-sm" id="ph-log-refresh" title="重新加载提交历史">刷新</button>
+              <button class="btn btn-ghost btn-sm" data-zoom title="放大 / 还原（Esc 也可还原）">⛶</button>
+            </div>
+            <div class="ph-body" id="ph-commits"><div class="ph-empty">（加载中…）</div></div>
+          </div>
+          <div class="ph-card">
+            <div class="ph-card-head"><span>待提交变更</span>
+              <span class="ph-sel-count" id="ph-sel-count" hidden></span>
+              <button class="btn btn-ghost btn-sm" id="btn-chg-view" title="切换 列表 / 树形 目录视图（勾选状态保留）">树形</button>
+              <button class="btn btn-ghost btn-sm" id="btn-ig-edit" title="查看 / 编辑忽略规则文件（右键文件行也可快速排除）">忽略规则</button>
+              <button class="btn btn-ghost btn-sm" id="ph-status-refresh" title="重新加载变更列表">刷新</button>
+              <button class="btn btn-ghost btn-sm" data-zoom title="放大 / 还原（Esc 也可还原）">⛶</button>
+            </div>
+            <div class="ph-body" id="ph-changes"><div class="ph-empty">（加载中…）</div></div>
+            <div class="ph-commit-bar" id="ph-commit-bar" hidden>
+              <input id="ph-commit-msg" placeholder="提交信息（必填）" />
+              <button class="btn btn-ghost btn-sm" id="btn-ph-commit" title="仅提交选中的文件">提交</button>
+              <button class="btn btn-primary btn-sm" id="btn-ph-commit-push" title="提交选中文件后推送到远程（Git）">提交并推送</button>
+            </div>
+          </div>
+        </div>
+        <div class="ph-logs" id="ph-logs"></div>
+      </section>
+
+      <!-- 卡片放大遮罩（放大卡片的宿主，点空白/Esc 还原） -->
+      <div id="ph-zoom" class="ph-zoom-overlay hidden"></div>
+
+      <section class="log-card">
+        <div class="log-head">
+          <span class="log-title">运行日志</span>
+          <label class="chk"><input type="checkbox" id="autoscroll" checked /> 自动滚动</label>
+          <span class="font-ctl" title="日志字号（10~24px，对主面板与首页卡片同时生效）">
+            <button class="btn btn-ghost btn-sm" id="font-minus" title="减小日志字号">A−</button>
+            <span id="font-val">13</span>
+            <button class="btn btn-ghost btn-sm" id="font-plus" title="增大日志字号">A＋</button>
+          </span>
+          <button class="btn btn-ghost btn-sm" id="btn-clear-log">清屏</button>
+          <span class="log-path" id="log-path"></span>
+        </div>
+        <div class="log-body" id="log-body">
+          <div class="log-placeholder">（暂无日志）</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- 项目右键菜单（功能项与悬停按钮完全一致：启动/停止/克隆/编辑；VCS 区需先绑定工作空间） -->
+  <div id="proj-menu" class="ctx-menu hidden">
+    <div class="ctx-item" data-act="start"><span class="ico">▶</span>一键启动全部</div>
+    <div class="ctx-item" data-act="stop"><span class="ico">■</span>一键停止全部</div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="clone"><span class="ico">⧉</span>克隆项目</div>
+    <div class="ctx-item" data-act="edit"><span class="ico">✎</span>编辑项目</div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="vcslog"><span class="ico">⎇</span>提交历史</div>
+    <div class="ctx-item" data-act="vcsstatus"><span class="ico">❑</span>待提交变更</div>
+  </div>
+
+  <!-- 服务右键菜单（名称/顺序/快捷键/可用状态与顶栏主功能按钮完全一致） -->
+  <div id="svc-menu" class="ctx-menu hidden">
+    <div class="ctx-item" data-act="start"><span class="ico">▶</span>启动<span class="kbd">Ctrl+Alt+S</span></div>
+    <div class="ctx-item" data-act="stop"><span class="ico">■</span>停止<span class="kbd">Ctrl+Alt+X</span></div>
+    <div class="ctx-item" data-act="restart"><span class="ico">⟳</span>重启<span class="kbd">Ctrl+Alt+R</span></div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="mvup"><span class="ico">↑</span>上移<span class="kbd">调整顺序</span></div>
+    <div class="ctx-item" data-act="mvdown"><span class="ico">↓</span>下移<span class="kbd">调整顺序</span></div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="edit"><span class="ico">✎</span>编辑<span class="kbd">Ctrl+Alt+E</span></div>
+    <div class="ctx-item" data-act="clone"><span class="ico">⧉</span>克隆<span class="kbd">Ctrl+Alt+C</span></div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item danger" data-act="del"><span class="ico">✕</span>删除<span class="kbd">Ctrl+Alt+D</span></div>
+  </div>
+
+  <!-- 项目弹窗（添加 / 编辑共用） -->
+  <div class="overlay hidden" id="modal-project">
+    <div class="modal">
+      <div class="modal-title" id="proj-modal-title">添加项目</div>
+      <div class="form">
+        <label>项目 ID<span class="req">*</span></label>
+        <input id="f-proj-id" placeholder="如 demo-app（字母/数字/_/-）" />
+        <label>名称</label>
+        <input id="f-proj-name" placeholder="如 演示项目" />
+        <label>备注</label>
+        <input id="f-proj-remark" placeholder="可选" />
+        <div id="proj-ws-section" class="ws-section full" hidden>
+          <label>工作空间（本地工作目录，用于版本历史/待提交变更）</label>
+          <div class="ws-row">
+            <input id="f-proj-workdir" placeholder="如 D:/apps/demo" />
+            <button class="btn btn-ghost btn-sm" id="btn-ws-bind">绑定</button>
+            <button class="btn btn-ghost btn-sm" id="btn-ws-unbind">解除</button>
+          </div>
+          <div class="ws-status" id="f-proj-ws-status">未绑定</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btn-proj-save">保存</button>
+        <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 服务弹窗 -->
+  <div class="overlay hidden" id="modal-service">
+    <div class="modal modal-xl">
+      <div class="modal-title" id="svc-modal-title">添加服务</div>
+      <div class="form form-2col">
+        <label>所属项目</label>
+        <select id="f-svc-proj"></select>
+        <label>服务 ID<span class="req">*</span></label>
+        <input id="f-svc-id" placeholder="如 backend" />
+        <label>名称</label>
+        <input id="f-svc-name" placeholder="如 Spring Boot 后端" />
+        <label>启动顺序</label>
+        <input id="f-svc-order" inputmode="numeric" placeholder="整数，小者先启（默认 0）" />
+        <label>启动命令<span class="req">*</span></label>
+        <input id="f-svc-command" class="wide" placeholder='如 java -jar D:/x/app.jar --server.port=9575' />
+        <label>启动前构建</label>
+        <input id="f-svc-build" class="wide" placeholder='可选，如 mvn clean package -DskipTests；启动前自动执行，失败或超时则不启动' />
+        <label>构建超时</label>
+        <input id="f-svc-build-to" inputmode="numeric" placeholder="秒（默认 600）" />
+        <label>工作目录</label>
+        <input id="f-svc-workdir" placeholder="可选，如 D:/apps/demo；构建与 classpath 扫描都在此执行" />
+        <label>就绪端口</label>
+        <input id="f-svc-port" inputmode="numeric" placeholder="可选，如 9575；一键启动时等待就绪" />
+        <label>就绪等待</label>
+        <input id="f-svc-wait" inputmode="numeric" placeholder="秒（默认 30，仅配置端口时生效）" />
+        <label>依赖服务</label>
+        <input id="f-svc-deps" placeholder="可选，逗号分隔，如 db,cache（一键启动时先启）" />
+        <div class="kv-block full">
+          <label class="kv-label">环境变量</label>
+          <div id="env-editor" class="kv-editor"></div>
+          <div class="kv-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-env-add">+ 添加变量</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btn-svc-save">保存</button>
+        <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Classpath 二级窗口：点击服务弹窗内 CLASSPATH 环境变量的值单元格唤起 -->
+  <div class="overlay hidden" id="modal-cp">
+    <div class="modal modal-wide">
+      <div class="modal-title">Classpath 条目<span class="kv-hint">（启动时注入 CLASSPATH 环境变量，java 默认读取）</span></div>
+      <div class="cp-pick-bar cp2-filter-bar">
+        <input id="cp2-filter" placeholder="关键字筛选条目，如 boot、lib、classes；留空显示全部" />
+      </div>
+      <div id="cp2-filter-empty" class="kv-empty-hint hidden">无匹配条目</div>
+      <div id="cp2-editor" class="kv-editor"></div>
+      <div id="cp2-pick" class="cp-pick hidden"></div>
+      <div class="kv-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-cp2-add">+ 添加条目</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-cp2-scan">自动扫描工作目录 jar</button>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btn-cp2-ok">确定</button>
+        <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 确认弹窗 -->
+  <div class="overlay hidden" id="modal-confirm">
+    <div class="modal modal-sm">
+      <div class="modal-title">确认操作</div>
+      <div class="confirm-text" id="confirm-text"></div>
+      <div class="modal-foot">
+        <button class="btn btn-danger" id="btn-confirm-ok">确认</button>
+        <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 提交历史弹窗（Git/SVN 行为一致） -->
+  <div class="overlay hidden" id="modal-vcslog">
+    <div class="modal modal-wide">
+      <div class="modal-title"><span id="vcslog-title">提交历史</span><span class="vcs-badge" id="vcslog-vcs" hidden></span></div>
+      <div class="vcs-body" id="vcslog-body"><div class="empty-hint">（加载中…）</div></div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost btn-sm" id="btn-vcslog-refresh">刷新</button>
+        <button class="btn btn-ghost" data-close>关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 待提交变更弹窗（Git/SVN 行为一致） -->
+  <div class="overlay hidden" id="modal-vcsstatus">
+    <div class="modal modal-wide">
+      <div class="modal-title"><span id="vcsstatus-title">待提交变更</span><span class="vcs-badge" id="vcsstatus-vcs" hidden></span></div>
+      <div class="vcs-body" id="vcsstatus-body"><div class="empty-hint">（加载中…）</div></div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost btn-sm" id="btn-vcsstatus-refresh">刷新</button>
+        <button class="btn btn-ghost" data-close>关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设置弹窗 -->
+  <div class="overlay hidden" id="modal-settings">
+    <div class="modal modal-sm">
+      <div class="modal-title">设置</div>
+      <div class="settings-list">
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">开机自启</div>
+            <div class="set-desc">登录 Windows 后自动启动 ServicePilot（不会自动启动服务）</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="set-autostart" /><span class="slider"></span></label>
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">服务状态通知</div>
+            <div class="set-desc">服务异常退出时在界面内弹出提醒</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="set-notify" /><span class="slider"></span></label>
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">退出时终止所有服务</div>
+            <div class="set-desc">退出应用时自动停止全部运行中的服务；应用崩溃或被强杀时同样终止，不留残留进程</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="set-killonexit" /><span class="slider"></span></label>
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">关闭时最小化到托盘</div>
+            <div class="set-desc">关闭窗口后保留在系统托盘，服务继续运行；从托盘菜单可彻底退出</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="set-tray" /><span class="slider"></span></label>
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">界面主题</div>
+            <div class="set-desc">切换即时生效，选择会被记住</div>
+          </div>
+          <div class="seg" id="theme-seg">
+            <button type="button" data-t="dark">深色</button>
+            <button type="button" data-t="light">亮色</button>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">GitHub Token</div>
+            <div class="set-desc">私有仓库检查更新用（建议只读权限的细粒度 Token），留空则仅可检测公开仓库</div>
+          </div>
+          <input type="password" id="set-token" class="upd-token" placeholder="ghp_…" autocomplete="off" />
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">软件更新</div>
+            <div class="set-desc" id="upd-desc">当前版本 <span id="upd-cur"></span>，点击「检查更新」获取最新版本</div>
+          </div>
+          <div class="upd-actions">
+            <button class="btn btn-ghost btn-sm" id="btn-check-update">检查更新</button>
+            <button class="btn btn-green btn-sm hidden" id="btn-do-update">下载并更新</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close>关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 忽略规则编辑弹窗（SVN=.svnignore / Git=.gitignore，保存即生效） -->
+  <div class="overlay hidden" id="modal-ignore">
+    <div class="modal">
+      <div class="modal-title">忽略规则 <span class="vcs-badge" id="ig-file"></span></div>
+      <div class="modal-body">
+        <div class="ig-hint">每行一条规则：`*.log` 通配、`node_modules/` 仅目录、`/build` 锚定根、`#` 注释；只影响「未纳管（?）」条目，已纳管改动始终显示。保存后立即生效。</div>
+        <textarea id="ig-text" spellcheck="false" rows="16"></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close>取消</button>
+        <button class="btn btn-primary" id="btn-ig-save">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 待提交变更行右键菜单：按需动态生成（精确 / 同名 / 同类型 / 所在目录） -->
+  <div id="ig-menu" class="ctx-menu hidden"></div>
+
+  <script>
+// ---- 测试桩：替换 Tauri IPC；scan_classpath 读 window.__SCAN__（可变） ----
+window.__SCAN__ = [
+  { path: "D:/work/proj/target/classes", size: null, mtime: 1760000000 },
+  { path: "D:/work/proj/target/app.jar", size: 123456, mtime: 1760000100 },
+  { path: "D:/work/proj/lib/a.jar", size: 2048, mtime: 1760000200 }
+];
+window.__SAVED__ = null; // 捕获 save_service 入参
+window.__TAURI__ = {
+  core: { invoke: async (cmd, args) => {
+    if (cmd === "scan_classpath") return window.__SCAN__;
+    if (cmd === "save_service") { window.__SAVED__ = args; return null; }
+    if (cmd === "overview") return { projects: [{ id: "p", name: "P", remark: "", services: [], workdir: null }], services: [] };
+    if (cmd === "get_settings") return { auto_start: false, notify: true, close_to_tray: true, theme: "dark", log_font_size: 13, github_token: "" };
+    if (cmd === "check_update") return { has_update: false };
+    if (cmd === "read_log") return { offset: 0, lines: [] };
+    if (cmd === "list_logs") return [];
+    return null;
+  } },
+  event: { listen: async () => () => {} }
+};
+  </script>
+  <script src="../ui/log-collapse.js"></script>
+  <script src="../ui/log-level.js"></script>
+  <script src="../ui/zoom-card.js"></script>
+  <script src="../ui/app.js"></script>
+
+<script>
+// ================= CLASSPATH 二级窗口回归（新流程） =================
+// 流程：打开服务弹窗（存量 classpath 迁移为 env CLASSPATH 行）→ 点值单元格
+// 唤起二级窗口 → 自动扫描（已有条目自动勾选）→ 改勾选 → 应用到列表 →
+// 确定写回 env 值 → 保存时 classpath 字段恒为 []（单一来源）。
+// 全部使用通用演示路径，不含任何真实项目路径。
+(async () => {
+  const out = [];
+  const t = (name, cond) => out.push((cond ? "PASS " : "FAIL ") + name);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const BS = String.fromCharCode(92); // 反斜杠（规避多层转义）
+  const $id = (id) => document.getElementById(id);
+  const P = "D:/work/proj/target/classes";
+  const JAR = "D:/work/proj/target/app.jar";
+  const LIB = "D:/work/proj/lib/a.jar";
+  const scan3 = [
+    { path: P, size: null, mtime: 1760000000 },
+    { path: JAR, size: 123456, mtime: 1760000100 },
+    { path: LIB, size: 2048, mtime: 1760000200 }
+  ];
+  const cp2Vals = () => [...$id("cp2-editor").querySelectorAll("input")].map((i) => i.value);
+  const pickState = () => {
+    const st = {};
+    for (const lab of document.querySelectorAll("#cp2-pick .cp-items .cp-item:not(.cp-item-head)")) {
+      const cb = lab.querySelector("input");
+      st[cb.value] = cb.checked;
+    }
+    return st;
+  };
+  const envCpInputEl = () => {
+    for (const r of $id("env-editor").querySelectorAll(".kv-row")) {
+      const [ik, iv] = r.querySelectorAll("input");
+      if (ik.value.trim().toUpperCase() === "CLASSPATH") return iv;
+    }
+    return null;
+  };
+  const baseRow = {
+    proj_id: "p", id: "s", name: "S", command: "java -jar x.jar",
+    build_command: "", build_timeout_secs: null, workdir: "D:/work/proj", env: {},
+    port: null, depends_on: [], order: 0, wait_secs: null, classpath: []
+  };
+  try {
+    await sleep(200);
+    state.projects = [{ id: "p", name: "P", remark: "", services: [], workdir: null }];
+
+    // ---------- S0 存量迁移：classpath 字段 → env CLASSPATH 行 ----------
+    openServiceModal({ ...baseRow,
+      classpath: ["D:" + BS + "work" + BS + "proj" + BS + "target" + BS + "classes", "lib/a.jar"] }, true);
+    const envRows = $id("env-editor").querySelectorAll(".kv-row");
+    t("S0 迁移出1行环境变量", envRows.length === 1);
+    const cpIv = envCpInputEl();
+    t("S0 键名为CLASSPATH", !!cpIv && envRows[0].querySelectorAll("input")[0].value === "CLASSPATH");
+    t("S0 值=分号连接(保留原写法)", cpIv && cpIv.value === "D:" + BS + "work" + BS + "proj" + BS + "target" + BS + "classes;lib/a.jar");
+    t("S0 值单元格只读", cpIv && cpIv.readOnly === true);
+    t("S0 值单元格带可点击类", cpIv && cpIv.classList.contains("cp-env-value"));
+    t("S0 值单元格有提示", cpIv && !!cpIv.title);
+    t("S0 旧区块已移除", !$id("cp-block") && !$id("cp-editor") && !$id("cp-summary") && !$id("btn-cp-add") && !$id("btn-cp-scan"));
+    // 已有 env CLASSPATH 时不再重复迁移
+    openServiceModal({ ...baseRow, env: { CLASSPATH: "x/y.jar" }, classpath: ["z/w.jar"] }, true);
+    t("S0 env已有CLASSPATH则不迁移", $id("env-editor").querySelectorAll(".kv-row").length === 1
+      && envCpInputEl().value === "x/y.jar");
+
+    // ---------- S1 点值开窗口 + 扫描自动勾选 ----------
+    openServiceModal({ ...baseRow,
+      classpath: ["D:" + BS + "work" + BS + "proj" + BS + "target" + BS + "classes", "lib/a.jar"] }, true);
+    envCpInputEl().click(); // 点击值单元格唤起二级窗口
+    t("S1 二级窗口已打开", !$id("modal-cp").classList.contains("hidden"));
+    t("S1 窗口初始2行(来自env)", cp2Vals().length === 2);
+    window.__SCAN__ = scan3;
+    $id("btn-cp2-scan").click();
+    await sleep(250);
+    t("S1 选择面板已显示", !$id("cp2-pick").classList.contains("hidden"));
+    const st1 = pickState();
+    t("S1 反斜杠绝对路径自动勾选", st1[P] === true);
+    t("S1 相对路径条目自动勾选", st1[LIB] === true);
+    t("S1 CLASSPATH没有的不勾", st1[JAR] === false);
+    const meta1 = (document.querySelector("#cp2-pick .cp-meta") || {}).textContent || "";
+    t("S1 诊断行计数正确", /现有 2 条 · 匹配扫描结果 2 条/.test(meta1));
+    t("S1 无禁用项(可手动取消)", [...document.querySelectorAll("#cp2-pick .cp-items input")].every((cb) => !cb.disabled));
+
+    // ---------- S2 改勾选 → 应用到列表 → 确定写回 env ----------
+    // 勾选态：P=取消、JAR=勾上、LIB=保持自动勾选（未动）⇒ 应用后应为 JAR+LIB
+    for (const lab of document.querySelectorAll("#cp2-pick .cp-items .cp-item:not(.cp-item-head)")) {
+      const cb = lab.querySelector("input");
+      if (cb.value === P) cb.checked = false;   // 取消已有项 = 移除
+      if (cb.value === JAR) cb.checked = true;  // 勾上新项 = 加入
+    }
+    [...document.querySelectorAll("#cp2-pick button")].find((b) => b.textContent === "应用到列表").click();
+    await sleep(80);
+    t("S2 应用后列表=剩余勾选项", cp2Vals().length === 2 && cp2Vals()[0] === JAR && cp2Vals()[1] === LIB);
+    t("S2 取消的classes已移除", !cp2Vals().includes(P));
+    t("S2 应用后面板收起", $id("cp2-pick").classList.contains("hidden"));
+    $id("btn-cp2-ok").click(); // 确定 → 写回 env
+    t("S2 确定后窗口关闭", $id("modal-cp").classList.contains("hidden"));
+    t("S2 确定写回env值", envCpInputEl() && envCpInputEl().value === JAR + ";" + LIB);
+
+    // ---------- S3 保存：classpath 恒 []，env 带 CLASSPATH ----------
+    $id("btn-svc-save").click();
+    await sleep(300);
+    t("S3 save_service 已调用", !!window.__SAVED__);
+    t("S3 classpath 字段为空数组(单一来源)", window.__SAVED__ && Array.isArray(window.__SAVED__.classpath) && window.__SAVED__.classpath.length === 0);
+    t("S3 env.CLASSPATH 已带上", window.__SAVED__ && window.__SAVED__.env && window.__SAVED__.env.CLASSPATH === JAR + ";" + LIB);
+
+    // ---------- S4 变体矩阵：路径匹配（编辑器=唯一实况） ----------
+    const variant = async (name, wd, cp, scan, expect) => {
+      $id("f-svc-workdir").value = wd;
+      const ed = $id("cp2-editor");
+      ed.innerHTML = "";
+      for (const v of cp) addCpRow(ed, v);
+      window.__SCAN__ = scan;
+      $id("btn-cp2-scan").click();
+      await sleep(200);
+      const st = pickState();
+      let ok = true;
+      for (const [p, want] of Object.entries(expect)) {
+        if (st[p] !== want) { ok = false; out.push("  差异[" + name + "] " + p + " 期望" + want + "实得" + st[p]); }
+      }
+      t("变体:" + name, ok);
+    };
+    await variant("绝对正斜杠+绝对wd", "D:/work/proj", [P], [{ path: P, size: null, mtime: 1760000000 }], { [P]: true });
+    await variant("反斜杠+绝对wd", "D:/work/proj",
+      ["D:" + BS + "work" + BS + "proj" + BS + "target" + BS + "classes"], [{ path: P, size: null, mtime: 1760000000 }], { [P]: true });
+    await variant("尾斜杠", "D:/work/proj", [P + "/"], [{ path: P, size: null, mtime: 1760000000 }], { [P]: true });
+    await variant("相对wd+相对扫描路径", "proj", ["target/classes"],
+      [{ path: "target/classes", size: null, mtime: 1760000000 }], { "target/classes": true });
+    await variant("编辑器相对+扫描绝对", "D:/work/proj", ["target/classes"],
+      [{ path: P, size: null, mtime: 1760000000 }], { [P]: true });
+    await variant("盘符大小写", "d:/WORK/proj", [P.toUpperCase()], [{ path: P, size: null, mtime: 1760000000 }], { [P]: true });
+    await variant("引号包裹", "D:/work/proj", ['"' + P + '"'], [{ path: P, size: null, mtime: 1760000000 }], { [P]: true });
+    await variant("wd带尾斜杠", "D:/work/proj/", ["target/classes"],
+      [{ path: P, size: null, mtime: 1760000000 }], { [P]: true });
+
+    // ---------- S5 删除行不被扫描自动勾选复活 ----------
+    $id("f-svc-workdir").value = "D:/work/proj";
+    const ed5 = $id("cp2-editor");
+    ed5.innerHTML = "";
+    addCpRow(ed5, P);
+    addCpRow(ed5, LIB);
+    ed5.querySelectorAll(".kv-row")[1].querySelector(".kv-x").click(); // 删掉 LIB 行
+    t("S5 删除后剩1行", cp2Vals().length === 1);
+    window.__SCAN__ = [{ path: P, size: null, mtime: 1760000000 }, { path: LIB, size: 2048, mtime: 1760000200 }];
+    $id("btn-cp2-scan").click();
+    await sleep(200);
+    const st5 = pickState();
+    t("S5 已删条目不被自动勾选", st5[LIB] === false && st5[P] === true);
+    [...document.querySelectorAll("#cp2-pick button")].find((b) => b.textContent === "应用到列表").click();
+    await sleep(80);
+    t("S5 应用后已删条目不复活", cp2Vals().length === 1 && cp2Vals()[0] === P);
+
+    // ---------- S6 兜底：无 env 行时「确定」自动补行 ----------
+    for (const r of $id("env-editor").querySelectorAll(".kv-row")) r.remove();
+    t("S6 env行已清空", !envCpInputEl());
+    openCpModal(); // 直接调用（无值单元格可点的异常路径）
+    t("S6 窗口打开且列表空", !$id("modal-cp").classList.contains("hidden") && cp2Vals().length === 0);
+    addCpRow($id("cp2-editor"), "D:/work/proj/lib/x.jar");
+    $id("btn-cp2-ok").click();
+    t("S6 自动补CLASSPATH行", envCpInputEl() && envCpInputEl().value === "D:/work/proj/lib/x.jar");
+    t("S6 补行后只读接线", envCpInputEl() && envCpInputEl().readOnly === true && envCpInputEl().classList.contains("cp-env-value"));
+
+    // ---------- S7 手动添加/删除条目按钮 ----------
+    $id("btn-cp2-add").click();
+    t("S7 手动添加1行", cp2Vals().length === 2 && cp2Vals()[1] === "");
+    $id("cp2-editor").querySelectorAll(".kv-row")[1].querySelector(".kv-x").click();
+    t("S7 删除按钮生效", cp2Vals().length === 1);
+
+    // ---------- S8 条目折叠：>6 条默认折叠，展开/收起可反复切换，删除后即时刷新 ----------
+    const ed8 = $id("cp2-editor");
+    const vis = () => [...ed8.querySelectorAll(".kv-row")].filter((r) => !r.classList.contains("kv-folded")).length;
+    const moreTxt = () => { const b = ed8.querySelector(".kv-more"); return b ? b.textContent : null; };
+    const fill7 = () => { ed8.innerHTML = ""; for (let i = 1; i <= 7; i++) addCpRow(ed8, "D:/work/proj/lib/j" + i + ".jar"); };
+    fill7();
+    refreshCpCollapse(ed8);
+    t("S8 7条默认折叠只显示4行", vis() === 4);
+    t("S8 折叠态按钮文案", moreTxt() === "… 还有 3 条，点击展开");
+    ed8.querySelector(".kv-more").click();
+    t("S8 点击展开全部可见", vis() === 7);
+    t("S8 展开态按钮=收起", moreTxt() === "收起");
+    ed8.querySelector(".kv-more").click(); // 原 bug：标记只设不清 ⇒ 永远收不下去
+    t("S8 再点收起恢复折叠", vis() === 4 && moreTxt() === "… 还有 3 条，点击展开");
+    // 展开态删除到 ≤6 条：more 按钮应移除
+    ed8.querySelector(".kv-more").click();
+    ed8.querySelectorAll(".kv-row")[6].querySelector(".kv-x").click();
+    t("S8 删到6条后more按钮移除", !ed8.querySelector(".kv-more") && vis() === 6);
+    // 折叠态删除：文案计数即时更新（8 条 → 删 1 → 7 条）
+    ed8.innerHTML = "";
+    for (let i = 1; i <= 8; i++) addCpRow(ed8, "D:/work/proj/lib/m" + i + ".jar");
+    refreshCpCollapse(ed8);
+    t("S8 8条折叠隐藏4条", vis() === 4 && moreTxt() === "… 还有 4 条，点击展开");
+    ed8.querySelectorAll(".kv-row")[7].querySelector(".kv-x").click();
+    t("S8 折叠态删除后计数更新", vis() === 4 && moreTxt() === "… 还有 3 条，点击展开");
+
+    // ---------- S9 重新打开二级窗口重置为折叠 ----------
+    envCpInputEl().value = Array.from({ length: 7 }, (_, i) => "D:/work/proj/lib/n" + (i + 1) + ".jar").join(";");
+    ed8.querySelector(".kv-more").click(); // 先展开
+    openCpModal(); // 重新打开（env 现值 7 条）
+    t("S9 重开modal默认折叠", [...$id("cp2-editor").querySelectorAll(".kv-row")].filter((r) => !r.classList.contains("kv-folded")).length === 4);
+
+    // ---------- S10 二级窗口条目快速搜索 ----------
+    envCpInputEl().value = [
+      "D:/work/proj/target/classes",
+      "D:/work/proj/target/app.jar",
+      "D:/work/proj/lib/boot-core.jar",
+      "D:/work/proj/lib/boot-web.jar",
+      "D:/work/proj/lib/util.jar",
+      "D:/work/proj/lib/util-sources.jar",
+      "D:/work/proj/conf/application.yml",
+      "D:/work/proj/conf/logback.xml"
+    ].join(";");
+    openCpModal();
+    const ed10 = $id("cp2-editor");
+    const f10 = $id("cp2-filter");
+    const visRows = () => [...ed10.querySelectorAll(".kv-row")].filter((r) => !r.classList.contains("cp2-filtered"));
+    const foldedHidden = () => [...ed10.querySelectorAll(".kv-row")].filter((r) => r.classList.contains("kv-folded") && !r.classList.contains("cp2-filtered")).length;
+    const typeKw = (kw) => { f10.value = kw; f10.dispatchEvent(new Event("input")); };
+    t("S10 打开时筛选框清空", f10.value === "");
+    t("S10 8条默认折叠(隐藏4条)", visRows().length === 8 && foldedHidden() === 4);
+    typeKw("boot");
+    t("S10 筛选boot匹配2行且无视折叠", visRows().length === 2 && foldedHidden() === 0);
+    t("S10 筛选态more按钮隐藏", getComputedStyle(ed10.querySelector(".kv-more")).display === "none");
+    t("S10 有匹配时无提示", $id("cp2-filter-empty").classList.contains("hidden"));
+    typeKw("BOOT");
+    t("S10 筛选大小写不敏感", visRows().length === 2);
+    typeKw("zzz");
+    t("S10 无匹配时显示提示", visRows().length === 0 && !$id("cp2-filter-empty").classList.contains("hidden"));
+    typeKw("");
+    t("S10 清空恢复折叠", visRows().length === 8 && foldedHidden() === 4);
+    // 筛选态手动添加：空行不匹配 ⇒ 隐藏；编辑为匹配值 ⇒ 显出
+    typeKw("extra");
+    $id("btn-cp2-add").click();
+    t("S10 新空行不匹配被隐藏", visRows().length === 0);
+    const newRow = [...ed10.querySelectorAll(".kv-row")].pop();
+    newRow.querySelector("input").value = "D:/work/proj/lib/extra.jar";
+    newRow.querySelector("input").dispatchEvent(new Event("input"));
+    t("S10 编辑为匹配值后显出", visRows().length === 1);
+    // 清空后删除行：过滤状态保持（无残留隐藏）
+    typeKw("");
+    ed10.querySelectorAll(".kv-row")[0].querySelector(".kv-x").click();
+    t("S10 删除后无过滤残留", visRows().length === 8 && foldedHidden() === 4);
+
+    // ---------- S11 扫描面板分类全选（classes / jar，先筛后选） ----------
+    $id("f-svc-workdir").value = "D:/work/proj";
+    window.__SCAN__ = [
+      { path: "D:/work/proj/svc-a/target/classes", size: null, mtime: 1760000000 },
+      { path: "D:/work/proj/svc-b/target/classes", size: null, mtime: 1760000000 },
+      { path: "D:/work/proj/svc-a/target/a.jar", size: 1024, mtime: 1760000100 },
+      { path: "D:/work/proj/svc-b/target/b.jar", size: 2048, mtime: 1760000100 },
+      { path: "D:/work/proj/lib/ext.jar", size: 512, mtime: 1760000200 }
+    ];
+    $id("btn-cp2-scan").click();
+    await sleep(250);
+    const chk11 = () => {
+      const st = {};
+      for (const lab of document.querySelectorAll("#cp2-pick .cp-items .cp-item:not(.cp-item-head)")) {
+        const cb = lab.querySelector("input"); st[cb.value] = cb.checked;
+      }
+      return st;
+    };
+    const btn11 = (txt) => [...document.querySelectorAll("#cp2-pick button")].find((b) => b.textContent === txt);
+    t("S11 初始全不勾", Object.values(chk11()).length === 5 && Object.values(chk11()).every((v) => v === false));
+    btn11("全选 classes").click();
+    let st11 = chk11();
+    t("S11 全选classes只勾classes", st11["D:/work/proj/svc-a/target/classes"] === true && st11["D:/work/proj/svc-b/target/classes"] === true
+      && st11["D:/work/proj/svc-a/target/a.jar"] === false && st11["D:/work/proj/lib/ext.jar"] === false);
+    btn11("全选 jar").click();
+    st11 = chk11();
+    t("S11 全选jar叠加且不动classes", st11["D:/work/proj/svc-a/target/a.jar"] === true && st11["D:/work/proj/svc-b/target/b.jar"] === true
+      && st11["D:/work/proj/lib/ext.jar"] === true && st11["D:/work/proj/svc-a/target/classes"] === true);
+    // 先筛后选：关键字过滤后分类全选只作用可见项
+    btn11("清空").click();
+    const filter11 = document.querySelector("#cp2-pick .cp-pick-bar input");
+    filter11.value = "svc-a";
+    filter11.dispatchEvent(new Event("input"));
+    t("S11 面板筛选生效(3项被过滤)", document.querySelectorAll("#cp2-pick .cp-item:not(.cp-item-head):not(.cp-group-head).cp-filtered").length === 3);
+    btn11("全选 jar").click();
+    st11 = chk11();
+    t("S11 筛选后全选jar只勾可见项", st11["D:/work/proj/svc-a/target/a.jar"] === true
+      && st11["D:/work/proj/svc-b/target/b.jar"] === false && st11["D:/work/proj/lib/ext.jar"] === false);
+    if (st11["D:/work/proj/svc-a/target/a.jar"] !== true || st11["D:/work/proj/svc-b/target/b.jar"] !== false || st11["D:/work/proj/lib/ext.jar"] !== false) {
+      out.push("  调试[S11] st=" + JSON.stringify(st11)
+        + " filtered=" + [...document.querySelectorAll("#cp2-pick .cp-item:not(.cp-item-head):not(.cp-group-head)")].map((l) => (l.classList.contains("cp-filtered") ? "H" : "V") + ":" + l.querySelector("input").value).join(","));
+    }
+    // 应用 + 确定写回 env（扫描范围外旧条目保留）
+    [...document.querySelectorAll("#cp2-pick button")].find((b) => b.textContent === "应用到列表").click();
+    await sleep(80);
+    $id("btn-cp2-ok").click();
+    const envV = envCpInputEl().value.split(";");
+    t("S11 写回env含勾选项", envV.includes("D:/work/proj/svc-a/target/a.jar"));
+    t("S11 扫描范围外旧条目保留", envV.includes("D:/work/proj/lib/boot-core.jar"));
+
+    // ---------- S12 模糊筛选（子序列匹配）+ 二级窗口加宽 ----------
+    // 受控数据（S11 后 env 实值不定，显式覆盖 3 条）
+    envCpInputEl().value = [
+      "D:/work/proj/lib/commons-lang3.jar",
+      "D:/work/proj/lib/boot-core.jar",
+      "D:/work/proj/conf/logback.xml",
+    ].join(";");
+    openCpModal();
+    const ed12 = $id("cp2-editor");
+    const vis12 = () => [...ed12.querySelectorAll(".kv-row")].filter((r) => !r.classList.contains("cp2-filtered"));
+    const f12 = $id("cp2-filter");
+    const type12 = (s) => { f12.value = s; f12.dispatchEvent(new Event("input")); };
+    t("S12 弹窗宽度≥860px", parseFloat(getComputedStyle(document.querySelector("#modal-cp .modal")).width) >= 860);
+    type12(""); // 基线：全可见
+    const base12 = vis12().length;
+    t("S12 清空关键字全可见", base12 >= 3);
+    type12("cl3"); // 子序列：commons-lang3.jar 的 c-l-3（跨词命中）
+    const cl3vals = vis12().map((r) => r.querySelector("input").value);
+    t("S12 子序列cl3命中commons-lang3", cl3vals.some((v) => v.toLowerCase().includes("commons-lang3")));
+    t("S12 子序列cl3不命中boot-core", !cl3vals.some((v) => v.toLowerCase().includes("boot-core")));
+    type12("bcj"); // 跨段子序列：boot-core.jar 的 b-c-j（路径分隔符不阻断）
+    t("S12 跨段bcj命中boot-core.jar", vis12().some((r) => r.querySelector("input").value.toLowerCase().includes("boot-core")));
+    type12("zzzz"); // 无匹配
+    t("S12 无匹配时提示显示", !$id("cp2-filter-empty").classList.contains("hidden") && vis12().length === 0);
+    type12("");
+    t("S12 清空后恢复全可见且无提示", vis12().length === base12 && $id("cp2-filter-empty").classList.contains("hidden"));
+  } catch (e) {
+    out.push("FAIL 异常 " + (e && e.stack || e));
+  }
+  const pre = document.createElement("pre");
+  pre.id = "test-out";
+  pre.textContent = out.join("\n");
+  document.body.appendChild(pre);
+})();
+</script>
+</body>
+</html>

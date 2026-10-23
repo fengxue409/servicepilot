@@ -1573,6 +1573,389 @@ $("btn-proj-save").addEventListener("click", async () => {
 });
 
 // ---------------- 服务弹窗 ----------------
+// ---------- 行式编辑器（环境变量 / classpath 通用骨架） ----------
+function kvRow(removeTip) {
+  const row = document.createElement("div");
+  row.className = "kv-row"; // 样式网格与保存逻辑都按 .kv-row 选择器查找
+  const x = document.createElement("button");
+  x.type = "button";
+  x.className = "kv-x";
+  x.textContent = "×";
+  x.title = removeTip;
+  x.onclick = () => {
+    // ★ 先从父容器派发再 remove：从已 detached 的 row 上派发不会气泡，
+    // onchange（折叠刷新 / env 行重新接线）根本收不到；必须 remove 之后再
+    // 让订阅方刷新，否则拿到的还是删除前的计数
+    const box = row.parentElement;
+    row.remove();
+    if (box) box.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  return [row, x];
+}
+
+function addEnvRow(box, k = "", v = "") {
+  const [row, x] = kvRow("删除此变量");
+  const ik = document.createElement("input");
+  ik.placeholder = "变量名，如 JAVA_HOME";
+  ik.value = k;
+  const iv = document.createElement("input");
+  iv.placeholder = "值（可为空）";
+  iv.value = v;
+  row.append(ik, iv, x);
+  box.appendChild(row);
+  if (!k) ik.focus();
+}
+
+function addCpRow(box, p = "") {
+  const [row, x] = kvRow("删除此条目");
+  row.classList.add("cp");
+  const ip = document.createElement("input");
+  ip.placeholder = "jar 包或 classes 目录路径，如 D:/x/target/app.jar";
+  ip.value = p;
+  ip.oninput = applyCp2Filter; // 筛选态下编辑值 ⇒ 可见性即时更新
+  row.append(ip, x);
+  box.appendChild(row);
+  if (!p) ip.focus();
+  return ip;
+}
+
+// classpath 行数多时折叠展示：> CP_FOLD_AT 条只显示前 CP_FOLD_KEEP 条，尾部一栏切换
+const CP_FOLD_AT = 6;
+const CP_FOLD_KEEP = 4;
+function refreshCpCollapse(cpBox, expand = false) {
+  // ★ 必须显式写 "1"/""：只设不清会让展开态点「收起」时标记残留，
+  // 行不折叠、按钮文本不回落——收起永远不生效（死结）
+  cpBox.dataset.expanded = expand ? "1" : "";
+  const rows = [...cpBox.querySelectorAll(".kv-row")];
+  const more = cpBox.querySelector(".kv-more");
+  if (rows.length <= CP_FOLD_AT) {
+    if (more) more.remove();
+    for (const r of rows) r.classList.remove("kv-folded");
+    return;
+  }
+  const expanded = cpBox.dataset.expanded === "1";
+  rows.forEach((r, i) => r.classList.toggle("kv-folded", !expanded && i >= CP_FOLD_KEEP));
+  let moreBtn = cpBox.querySelector(".kv-more");
+  if (!moreBtn) {
+    moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "kv-more";
+    cpBox.appendChild(moreBtn);
+    moreBtn.onclick = () => refreshCpCollapse(cpBox, cpBox.dataset.expanded !== "1");
+  }
+  const hidden = rows.filter((r) => r.classList.contains("kv-folded")).length;
+  moreBtn.textContent = expanded ? "收起" : `… 还有 ${hidden} 条，点击展开`;
+}
+
+// 模糊匹配：关键字的每个字符按顺序出现在目标串中（子序列），
+// 如 "cl3" 命中 commons-lang3.jar、"l4j" 命中 log4j.jar——输错/省略也能定位
+function fuzzyHit(text, kw) {
+  if (!kw) return true;
+  let i = 0;
+  for (const ch of text) {
+    if (ch === kw[i]) i++;
+    if (i >= kw.length) return true;
+  }
+  return false;
+}
+
+// 二级窗口条目快速筛选：关键字实时过滤（模糊匹配整条路径，大小写不敏感）。
+// 筛选期间无视折叠——匹配行全部可见、.kv-more 计数条临时隐藏；清空关键字后
+// 折叠态自然恢复（只切 class，不破坏 DOM 上的折叠状态）
+function applyCp2Filter() {
+  const ed = $("cp2-editor");
+  const kw = ($("cp2-filter").value || "").trim().toLowerCase();
+  ed.classList.toggle("filtering", !!kw);
+  let shown = 0;
+  for (const r of ed.querySelectorAll(".kv-row")) {
+    const v = (r.querySelector("input").value || "").toLowerCase();
+    const hit = !kw || fuzzyHit(v, kw);
+    r.classList.toggle("cp2-filtered", !hit);
+    if (hit) shown++;
+  }
+  $("cp2-filter-empty").classList.toggle("hidden", !(kw && shown === 0));
+}
+
+// ---------- classpath 二级窗口（由 CLASSPATH 环境变量值单元格点击唤起） ----------
+// 单一来源：环境变量 CLASSPATH 的值即条目列表（分号分隔）。点击该值单元格
+// 弹出二级窗口，窗口内是行式条目列表，可手动添加、自动扫描（选择面板），
+// 确定后写回环境变量值。旧版独立 Classpath 区块/摘要框已移除。
+function wireCpTrigger(envBox) {
+  // CLASSPATH 行的值单元格设为只读+可点击（点击唤起二级窗口）
+  for (const r of envBox.querySelectorAll(".kv-row")) {
+    const [ik, iv] = r.querySelectorAll("input");
+    if (ik && ik.value.trim().toUpperCase() === "CLASSPATH" && iv && !iv.readOnly) {
+      iv.readOnly = true;
+      iv.classList.add("cp-env-value");
+      iv.title = "点击管理 Classpath 条目";
+      iv.onclick = openCpModal;
+    }
+  }
+}
+function openCpModal() {
+  const ed = $("cp2-editor");
+  ed.innerHTML = "";
+  ed.dataset.expanded = ""; // 每次打开默认折叠（残留展开标记先清掉）
+  // 初始列表 = 环境变量 CLASSPATH 现值（打开服务弹窗时已把旧 classpath 条目迁移进来）
+  for (const v of envCpVals()) addCpRow(ed, v);
+  // × 删除行后派发 change ⇒ 折叠计数/「还有 N 条」按钮即时刷新；筛选框同步重放
+  ed.onchange = () => { refreshCpCollapse(ed); applyCp2Filter(); };
+  // 快速筛选：每次打开清空关键字，输入即时过滤
+  const f = $("cp2-filter");
+  f.value = "";
+  f.oninput = applyCp2Filter;
+  applyCp2Filter();
+  refreshCpCollapse(ed);
+  const pick = $("cp2-pick");
+  pick.innerHTML = "";
+  pick.classList.add("hidden");
+  openModal("modal-cp");
+}
+
+// ---------- classpath 扫描选择面板 ----------
+// 与条目列表双向同步的勾选视图：打开时解析编辑器内现有条目（归一化：反斜杠→
+// 正斜杠、相对按工作目录补全、忽略大小写），匹配上的自动勾选；勾选可自由增删，
+// 应用时勾选结果写回条目列表，扫描范围外的既有条目原样保留。三列网格
+// （文件名/大小/修改时间）对齐；顶部关键字实时筛选。
+// 环境变量 CLASSPATH 行读写（单一来源的存取口：二级窗口开/关都经它）
+function envCpInput() {
+  for (const r of $("env-editor").querySelectorAll(".kv-row")) {
+    const [ik, iv] = r.querySelectorAll("input");
+    if (ik && ik.value.trim().toUpperCase() === "CLASSPATH") return iv;
+  }
+  return null;
+}
+function envCpVals() {
+  return (envCpInput()?.value || "").split(";").map((s) => s.trim()).filter(Boolean);
+}
+function fmtSize(n) {
+  if (n == null) return "—";
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+function fmtMtime(sec) {
+  if (sec == null) return "—";
+  const d = new Date(sec * 1000);
+  const p2 = (x) => String(x).padStart(2, "0");
+  const md = `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  return d.getFullYear() === new Date().getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}-${md}`;
+}
+function showCpPicker(list, editorEl, pickEl) {
+  const panel = pickEl;
+  const wd = $("f-svc-workdir").value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  // 路径归一化：反斜杠→正斜杠、去首尾引号、去尾斜杠、去空格。
+  // ★ 必须先归一化再判盘符：原始写法 "D:\x\a.jar" 过不了 /^[A-Za-z]:\// 正则
+  // （正则只认正斜杠），会被误判成相对路径拼出垃圾键——匹配全落空的根因。
+  const norm = (s) => s.trim().replace(/\\/g, "/").replace(/^["']+|["']+$/g, "").replace(/\/+$/, "");
+  const abs = (p) => {
+    const q = norm(p);
+    return !wd || /^[a-zA-Z]:\//.test(q) || q.startsWith("/") ? q : `${wd}/${q}`;
+  };
+  const key = (p) => abs(p).toLowerCase(); // Windows 路径不区分大小写
+  // 解析当前 CLASSPATH：匹配上的条目自动勾选（可取消=移除），未匹配的（手写通配、
+  // 工作目录外路径等）不进列表，应用时原样保留。
+  // 唯一实况来源 = 传入的条目编辑器（二级窗口 cp2-editor，其初值即 env CLASSPATH）；
+  // 不能再叠加 envCpVals()：用户在窗口里删掉的行会被扫描自动勾选复活
+  const cpList = [...editorEl.querySelectorAll("input")].map((i) => i.value).filter((v) => norm(v)).map(key);
+  const cpKeys = new Set(cpList);
+  panel.innerHTML = "";
+  panel.classList.remove("hidden");
+
+  // 顶部关键字筛选：实时过滤条目（匹配完整路径+相对路径，大小写不敏感），组内全隐藏则整组隐藏
+  const bar = document.createElement("div");
+  bar.className = "cp-pick-bar";
+  const filter = document.createElement("input");
+  filter.placeholder = "关键字筛选，如 boot、lib、classes；留空显示全部";
+  bar.append(filter);
+  panel.append(bar);
+
+  // 按目录分组（保持扫描顺序 = 后端字典序）
+  const groups = new Map();
+  for (const e of list) {
+    const p = e.path;
+    const i = p.lastIndexOf("/");
+    const dir = i > 0 ? p.slice(0, i) : p;
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir).push(e);
+  }
+
+  const rel = (p) => (wd && p.startsWith(wd + "/") ? p.slice(wd.length + 1) : p);
+  // 多候选键 + 段边界后缀兜底：一个条目可能以绝对/相对/尾斜杠等形态存在于
+  // CLASSPATH，也可能因工作目录本身是相对路径导致扫描返回相对路径——
+  // 精确键命中任一候选，或任一候选互为路径后缀（段边界）都算已配置
+  const cand = (p) => [...new Set([key(p), norm(p).toLowerCase(), (rel(p) || "").toLowerCase()])];
+  const hit = (a, b) => a.endsWith("/" + b) || b.endsWith("/" + a);
+  const inCp = (e) => {
+    const ks = cand(e.path);
+    return ks.some((k) => cpKeys.has(k)) || cpList.some((k) => ks.some((x) => hit(k, x)));
+  };
+  const th = (t) => Object.assign(document.createElement("span"), { textContent: t });
+  const frag = document.createDocumentFragment(); // 分组先入片段，便于 meta 行插到组之前
+  for (const [dir, entries] of groups) {
+    const box = document.createElement("div");
+    box.className = "cp-group";
+    // 组头：目录名 + 条数徽标（无勾选框，首列占位与条目勾选框对齐）
+    const head = document.createElement("div");
+    head.className = "cp-item cp-group-head";
+    const dirCode = document.createElement("code");
+    dirCode.className = "cp-name";
+    dirCode.textContent = rel(dir);
+    dirCode.title = dir;
+    const badge = document.createElement("span");
+    badge.className = "cp-badge";
+    badge.textContent = `${entries.length} 条`;
+    head.append(th(""), dirCode, badge);
+    box.append(head);
+
+    const items = document.createElement("div");
+    items.className = "cp-items";
+    // 列头行（与条目行同一网格模板，保证三列严格对齐）
+    const thead = document.createElement("div");
+    thead.className = "cp-item cp-item-head";
+    thead.append(th(""), th("文件名"), Object.assign(th("大小"), { className: "cp-num" }), Object.assign(th("修改时间"), { className: "cp-num" }));
+    items.append(thead);
+    for (const e of entries) {
+      const lab = document.createElement("label");
+      lab.className = "cp-item";
+      lab.dataset.key = `${e.path} ${rel(e.path)}`.toLowerCase(); // 筛选匹配全文
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = e.path;
+      // 同步语义：已在 CLASSPATH 中（归一化比对）⇒ 自动勾选，可手动取消=移除；
+      // 不在 ⇒ 不勾选，勾上=加入。全程可交互，无禁用项。
+      cb.checked = inCp(e);
+      const code = document.createElement("code");
+      code.className = "cp-name";
+      code.textContent = rel(e.path);
+      code.title = e.path;
+      const size = Object.assign(document.createElement("span"), { textContent: fmtSize(e.size) });
+      size.className = "cp-num";
+      const mtime = Object.assign(document.createElement("span"), { textContent: fmtMtime(e.mtime) });
+      mtime.className = "cp-num";
+      lab.append(cb, code, size, mtime);
+      items.append(lab);
+    }
+    box.append(items);
+    frag.append(box);
+  }
+
+  // 诊断行：CLASSPATH 现有多少条、其中多少条匹配到本次扫描结果
+  // （匹配数为 0 而列表非空时，大概率是工作目录或路径写法问题，一眼可查）
+  const meta = document.createElement("div");
+  meta.className = "cp-meta";
+  const matchedN = list.filter(inCp).length;
+  meta.textContent = `CLASSPATH 现有 ${cpList.length} 条 · 匹配扫描结果 ${matchedN} 条`;
+  panel.append(meta, frag);
+
+  // 关键字筛选
+  const applyFilter = () => {
+    const kw = filter.value.trim().toLowerCase();
+    for (const box of panel.querySelectorAll(".cp-group")) {
+      let shown = 0;
+      // ★ 必须排除 .cp-group-head：组头无 dataset.key，混进来会
+      // undefined.includes(kw) 抛异常，整个筛选静默失效
+      for (const lab of box.querySelectorAll(".cp-item:not(.cp-item-head):not(.cp-group-head)")) {
+        // 面板筛选保持精确子串：模糊过宽会让「全选 classes/jar（先筛后选）」误勾
+        const hit = !kw || lab.dataset.key.includes(kw);
+        lab.classList.toggle("cp-filtered", !hit);
+        if (hit) shown++;
+      }
+      box.classList.toggle("hidden", shown === 0); // 组内无匹配整组隐藏
+    }
+  };
+  filter.addEventListener("input", applyFilter);
+
+  const foot = document.createElement("div");
+  foot.className = "cp-pick-foot";
+  const count = document.createElement("span");
+  count.className = "cp-count";
+  const recount = () => {
+    count.textContent = `已选 ${panel.querySelectorAll(".cp-items input:checked").length} 条`;
+  };
+  panel.addEventListener("change", recount);
+  recount();
+  // 当前筛选可见的条目（先筛后选：关键字过滤后只操作可见项）
+  const visibleItems = () => [...panel.querySelectorAll(".cp-item:not(.cp-item-head):not(.cp-group-head)")]
+    .filter((lab) => !lab.classList.contains("cp-filtered"));
+  const selAll = document.createElement("button");
+  selAll.type = "button";
+  selAll.className = "btn btn-ghost btn-sm";
+  selAll.textContent = "全选";
+  selAll.onclick = () => {
+    for (const lab of visibleItems()) lab.querySelector("input").checked = true;
+    recount();
+  };
+  // 分类全选：只勾 classes 输出目录 / 只勾 *.jar（可见项内，互不影响另一类）
+  const selBy = (text, re) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn btn-ghost btn-sm";
+    b.textContent = text;
+    b.onclick = () => {
+      for (const lab of visibleItems()) {
+        if (re.test(lab.querySelector("input").value)) lab.querySelector("input").checked = true;
+      }
+      recount();
+    };
+    return b;
+  };
+  const selClasses = selBy("全选 classes", /(^|\/)classes(\/|$)/i);
+  const selJar = selBy("全选 jar", /\.jar$/i);
+  const clearAll = document.createElement("button");
+  clearAll.type = "button";
+  clearAll.className = "btn btn-ghost btn-sm";
+  clearAll.textContent = "清空";
+  clearAll.onclick = () => {
+    for (const cb of panel.querySelectorAll(".cp-items input")) cb.checked = false;
+    recount();
+  };
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "btn btn-ghost btn-sm";
+  cancel.textContent = "取消";
+  cancel.onclick = () => { panel.innerHTML = ""; panel.classList.add("hidden"); };
+  const apply = document.createElement("button");
+  apply.type = "button";
+  apply.className = "btn btn-primary btn-sm";
+  apply.textContent = "应用到列表";
+  apply.onclick = () => {
+    // 只收集用户勾选的条目
+    const vals = [...panel.querySelectorAll(".cp-items input:checked")].map((cb) => norm(cb.value));
+    // 与勾选判定同口径（含后缀兜底）：被扫描列表覆盖的条目由勾选结果说话，
+    // 未被覆盖的（手写通配、工作目录外路径）原样保留，不丢配置
+    const covered = (p) => list.some((e) => cand(e.path).some((x) => x === key(p) || hit(key(p), x)));
+    const curRows = [...editorEl.querySelectorAll("input")].map((i) => norm(i.value)).filter(Boolean);
+    // 只信编辑器实况：二级窗口初始列表本就由 env CLASSPATH 填充，若再合并
+    // 一份 env 现值，用户刚在窗口里删掉的行会被又加回来（撤销删除）
+    const keptRows = curRows.filter((p) => !covered(p)); // 扫描范围外的既有条目原样保留
+    // 合并去重（按归一化键保序）
+    const seen = new Set();
+    const final = [];
+    for (const v of [...keptRows, ...vals]) {
+      const k = key(v);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      final.push(v);
+    }
+    const cpBox = editorEl;
+    cpBox.innerHTML = "";
+    for (const v of final) addCpRow(cpBox, v);
+    refreshCpCollapse(cpBox);
+    applyCp2Filter(); // 应用后按当前关键字重放（新行可能不匹配）
+    const valKeys = new Set(vals.map(key));
+    const added = vals.filter((v) => !cpKeys.has(key(v))).length;
+    const removed = [...cpKeys].filter((k) => !valKeys.has(k)).length;
+    // 只写二级窗口内的条目列表；环境变量 CLASSPATH 的回写统一由「确定」按钮完成
+    //（单一来源，避免双写翻倍）
+    toast(`已应用到列表：共 ${final.length} 条（新增 ${added}、移除 ${removed}）`, false);
+    cancel.onclick(); // 复用取消逻辑收起面板
+  };
+  foot.append(count, selAll, selClasses, selJar, clearAll, cancel, apply);
+  panel.append(foot);
+}
+
 function fillProjSelect(selectedProj) {
   const sel = $("f-svc-proj");
   sel.innerHTML = "";
@@ -1595,29 +1978,46 @@ function openServiceModal(row, editing) {
   $("f-svc-id").disabled = editing;
   $("f-svc-name").value = editing ? row.name : "";
   $("f-svc-command").value = editing ? row.command : "";
+  $("f-svc-build").value = editing && row.build_command ? row.build_command : "";
+  $("f-svc-build-to").value = editing && row.build_timeout_secs != null ? row.build_timeout_secs : "";
   $("f-svc-workdir").value = editing ? row.workdir : "";
-  $("f-svc-env").value = editing
-    ? Object.entries(row.env).map(([k, v]) => `${k}=${v}`).join("\n")
-    : "";
+  const envBox = $("env-editor");
+  envBox.innerHTML = "";
+  if (editing) for (const [k, v] of Object.entries(row.env || {})) addEnvRow(envBox, k, v);
+  // 存量迁移：独立 classpath 字段已废弃，单一来源 = 环境变量 CLASSPATH。
+  // 旧数据（env 无 CLASSPATH 行但 classpath 非空）打开时合并成一条变量，
+  // 保存即完成迁移（store 侧 classpath 置空，java 经 env 读取）
+  const hasCpEnv = Object.keys(row.env || {}).some((k) => k.trim().toUpperCase() === "CLASSPATH");
+  if (editing && !hasCpEnv && (row.classpath || []).length > 0) {
+    addEnvRow(envBox, "CLASSPATH", row.classpath.join(";"));
+  }
+  // CLASSPATH 值单元格只读化，点击唤起二级窗口；增删环境变量行后重新接线
+  envBox.onchange = () => wireCpTrigger(envBox);
+  wireCpTrigger(envBox);
   $("f-svc-port").value = editing && row.port != null ? row.port : "";
   $("f-svc-deps").value = editing && row.depends_on ? row.depends_on.join(",") : "";
   $("f-svc-order").value = editing && row.order ? row.order : "";
   $("f-svc-wait").value = editing && row.wait_secs != null ? row.wait_secs : "";
   $("btn-svc-save").onclick = async () => {
     const env = {};
-    for (const line of $("f-svc-env").value.split("\n")) {
-      const t = line.trim();
-      if (!t) continue;
-      const i = t.indexOf("=");
-      if (i <= 0) { toast(`环境变量格式应为 K=V，收到 "${t}"`, true); return; }
-      env[t.slice(0, i).trim()] = t.slice(i + 1);
+    for (const r of $("env-editor").querySelectorAll(".kv-row")) {
+      const [ik, iv] = r.querySelectorAll("input");
+      const k = ik.value.trim();
+      if (!k) { toast("环境变量名不能为空", true); return; }
+      if (k in env) { toast(`环境变量 "${k}" 重复，请合并或删除`, true); return; }
+      env[k] = iv.value;
     }
+    // classpath 单一来源 = 环境变量 CLASSPATH（Rust 侧 env 已全量注入子进程），
+    // 旧独立字段恒传空数组：保存即清空，完成向 env 单一来源的迁移
+    const classpath = [];
     const num = (el, what) => {
       const v = $(el).value.trim();
       if (!v) return { ok: true, val: null };
       const n = Number(v);
-      if (!Number.isInteger(n) || n < (what === "port" ? 1 : what === "wait" ? 1 : -2147483648) || n > (what === "port" ? 65535 : what === "wait" ? 600 : 2147483647)) {
-        return { ok: false, msg: `${what} 应为有效整数（端口 1~65535，等待 1~600），收到 "${v}"` };
+      const min = what === "port" || what === "wait" || what === "bto" ? 1 : -2147483648;
+      const max = what === "port" ? 65535 : what === "wait" ? 600 : what === "bto" ? 86400 : 2147483647;
+      if (!Number.isInteger(n) || n < min || n > max) {
+        return { ok: false, msg: `${what === "bto" ? "构建超时" : what} 应为有效整数（端口 1~65535，等待 1~600，构建超时 1~86400），收到 "${v}"` };
       }
       return { ok: true, val: n };
     };
@@ -1628,14 +2028,20 @@ function openServiceModal(row, editing) {
     const w = num("f-svc-wait", "wait");
     if (!w.ok) { toast(w.msg, true); return; }
     if (w.val != null && p.val == null) { toast("「就绪等待」仅在配置了「就绪端口」时生效", true); return; }
+    const bt = num("f-svc-build-to", "bto");
+    if (!bt.ok) { toast(bt.msg, true); return; }
+    if (bt.val != null && !$("f-svc-build").value.trim()) { toast("「构建超时」仅在配置了「启动前构建」时生效", true); return; }
     try {
       await invoke("save_service", {
         proj: $("f-svc-proj").value,
         id: $("f-svc-id").value,
         name: $("f-svc-name").value,
         command: $("f-svc-command").value,
+        buildCommand: $("f-svc-build").value,
+        buildTo: bt.val,
         workdir: $("f-svc-workdir").value,
         env,
+        classpath,
         orig: orig,
         port: p.val,
         deps: $("f-svc-deps").value.trim(),
@@ -1648,6 +2054,37 @@ function openServiceModal(row, editing) {
     } catch (e) {
       toast(String(e), true);
     }
+  };
+  $("btn-env-add").onclick = () => addEnvRow($("env-editor"));
+  // 二级窗口（modal-cp）：条目列表的手动添加 / 自动扫描 / 确定写回
+  $("btn-cp2-add").onclick = () => {
+    addCpRow($("cp2-editor"));
+    refreshCpCollapse($("cp2-editor"), true); // 手动添加时展开，避免新行被折叠藏住
+    applyCp2Filter(); // 新行若不匹配当前关键字，即时隐藏
+  };
+  $("btn-cp2-scan").onclick = async () => {
+    const wd = $("f-svc-workdir").value.trim();
+    if (!wd) { toast("请先填写工作目录，再执行自动扫描", true); return; }
+    try {
+      const list = await invoke("scan_classpath", { workdir: wd });
+      if (list.length === 0) { toast("未扫描到 jar 或 classes 目录（检查工作目录是否正确）", true); return; }
+      showCpPicker(list, $("cp2-editor"), $("cp2-pick"));
+    } catch (e) {
+      toast(String(e), true);
+    }
+  };
+  $("btn-cp2-ok").onclick = () => {
+    // 二级窗口实况 → 写回环境变量 CLASSPATH（单一来源；窗口由值单元格唤起，
+    // 必有该行，addEnvRow 兜底仅防异常路径）
+    const vals = [...$("cp2-editor").querySelectorAll("input")].map((i) => i.value.trim()).filter(Boolean);
+    const iv = envCpInput();
+    if (iv) {
+      iv.value = vals.join(";");
+    } else {
+      addEnvRow($("env-editor"), "CLASSPATH", vals.join(";"));
+      wireCpTrigger($("env-editor"));
+    }
+    closeModal("modal-cp");
   };
   openModal("modal-service");
   if (!editing) $("f-svc-id").focus();

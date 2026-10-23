@@ -156,32 +156,62 @@
 
   <!-- 服务弹窗 -->
   <div class="overlay hidden" id="modal-service">
-    <div class="modal modal-wide">
+    <div class="modal modal-xl">
       <div class="modal-title" id="svc-modal-title">添加服务</div>
-      <div class="form">
-        <label>所属项目<span class="req">*</span></label>
+      <div class="form form-2col">
+        <label>所属项目</label>
         <select id="f-svc-proj"></select>
         <label>服务 ID<span class="req">*</span></label>
         <input id="f-svc-id" placeholder="如 backend" />
         <label>名称</label>
         <input id="f-svc-name" placeholder="如 Spring Boot 后端" />
+        <label>启动顺序</label>
+        <input id="f-svc-order" inputmode="numeric" placeholder="整数，小者先启（默认 0）" />
         <label>启动命令<span class="req">*</span></label>
-        <input id="f-svc-command" placeholder='如 java -jar D:/x/app.jar --server.port=9575' />
+        <input id="f-svc-command" class="wide" placeholder='如 java -jar D:/x/app.jar --server.port=9575' />
+        <label>启动前构建</label>
+        <input id="f-svc-build" class="wide" placeholder='可选，如 mvn clean package -DskipTests；启动前自动执行，失败或超时则不启动' />
+        <label>构建超时</label>
+        <input id="f-svc-build-to" inputmode="numeric" placeholder="秒（默认 600）" />
         <label>工作目录</label>
-        <input id="f-svc-workdir" placeholder="可选，如 D:/apps/demo" />
-        <label>环境变量</label>
-        <textarea id="f-svc-env" rows="3" placeholder="每行一个：KEY=VALUE"></textarea>
+        <input id="f-svc-workdir" placeholder="可选，如 D:/apps/demo；构建与 classpath 扫描都在此执行" />
         <label>就绪端口</label>
-        <input id="f-svc-port" inputmode="numeric" placeholder="可选，如 9575；一键启动时等待该端口就绪" />
+        <input id="f-svc-port" inputmode="numeric" placeholder="可选，如 9575；一键启动时等待就绪" />
+        <label>就绪等待</label>
+        <input id="f-svc-wait" inputmode="numeric" placeholder="秒（默认 30，仅配置端口时生效）" />
         <label>依赖服务</label>
         <input id="f-svc-deps" placeholder="可选，逗号分隔，如 db,cache（一键启动时先启）" />
-        <label>启动顺序</label>
-        <input id="f-svc-order" inputmode="numeric" placeholder="可选，整数，小者先启（默认 0 按声明顺序）" />
-        <label>就绪等待</label>
-        <input id="f-svc-wait" inputmode="numeric" placeholder="可选，秒（默认 30，仅配置了端口时生效）" />
+        <div class="kv-block full">
+          <label class="kv-label">环境变量</label>
+          <div id="env-editor" class="kv-editor"></div>
+          <div class="kv-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-env-add">+ 添加变量</button>
+          </div>
+        </div>
       </div>
       <div class="modal-foot">
         <button class="btn btn-primary" id="btn-svc-save">保存</button>
+        <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Classpath 二级窗口：点击服务弹窗内 CLASSPATH 环境变量的值单元格唤起 -->
+  <div class="overlay hidden" id="modal-cp">
+    <div class="modal modal-wide">
+      <div class="modal-title">Classpath 条目<span class="kv-hint">（启动时注入 CLASSPATH 环境变量，java 默认读取）</span></div>
+      <div class="cp-pick-bar cp2-filter-bar">
+        <input id="cp2-filter" placeholder="关键字筛选条目，如 boot、lib、classes；留空显示全部" />
+      </div>
+      <div id="cp2-filter-empty" class="kv-empty-hint hidden">无匹配条目</div>
+      <div id="cp2-editor" class="kv-editor"></div>
+      <div id="cp2-pick" class="cp-pick hidden"></div>
+      <div class="kv-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-cp2-add">+ 添加条目</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-cp2-scan">自动扫描工作目录 jar</button>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btn-cp2-ok">确定</button>
         <button class="btn btn-ghost" data-close>取消</button>
       </div>
     </div>
