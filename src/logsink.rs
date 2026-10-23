@@ -162,12 +162,41 @@ mod tests {
     }
 
     #[test]
-    fn complete_prefix_keeps_partial_line() {
-        // 完整行 + 半行：只消费完整行部分，半行长度不被计入
-        let t = "aaa\nbb";
-        assert_eq!(complete_prefix(t), "aaa\n");
-        assert_eq!(complete_prefix("abc"), "");
-        assert_eq!(complete_prefix("a\nb\n"), "a\nb\n");
+    fn read_since_offset_never_drifts_on_invalid_utf8() {
+        // GBK 字节（如中文 Windows 下 Java/mvn 输出）不是合法 UTF-8：
+        // 旧实现用 from_utf8_lossy 后的字符串长度推进偏移，替换字符 U+FFFD
+        // 膨胀导致偏移漂移，最终 len < offset 被误判「已轮转」而重置展示。
+        let dir = std::env::temp_dir().join(format!("sp-gbk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("svc.log");
+        // 两行，每行含 GBK 编码「你好」(0xC4 0xE3 0xBA 0xC3) 与合法前后缀
+        let mut bytes: Vec<u8> = Vec::new();
+        for i in 0..2 {
+            bytes.extend_from_slice(format!("INFO line{} ", i).as_bytes());
+            bytes.extend_from_slice(&[0xC4, 0xE3, 0xBA, 0xC3]);
+            bytes.push(b'\n');
+        }
+        std::fs::write(&p, &bytes).unwrap();
+        let file_len = fs::metadata(&p).unwrap().len();
+
+        let (off1, lines1) = read_since(&p, 0).unwrap();
+        assert_eq!(off1, file_len, "偏移必须等于文件真实字节数（不得因 lossy 膨胀漂移）");
+        assert_eq!(lines1.len(), 2);
+        // 连续跟读：文件未变时不得再产出内容，更不得触发轮转重置
+        let (off2, lines2) = read_since(&p, off1).unwrap();
+        assert_eq!(off2, off1);
+        assert!(lines2.is_empty(), "文件未增长时不应有新行");
+        // 再追加一行 GBK，增量读取偏移仍精确
+        let extra = b"ERROR x \xB4\xED\xCE\xF3\n";
+        let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        use std::io::Write as _;
+        f.write_all(extra).unwrap();
+        f.flush().unwrap();
+        let (off3, lines3) = read_since(&p, off2).unwrap();
+        assert_eq!(off3, file_len + extra.len() as u64);
+        assert_eq!(lines3.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -203,16 +232,11 @@ pub fn tail(path: &Path, n: usize) -> Result<Vec<String>, String> {
     Ok(lines[start..].iter().map(|s| s.to_string()).collect())
 }
 
-/// 取文本中「完整行前缀」：到末尾最后一个 \n 为止；无 \n 返回空（半行留给下一轮）
-pub fn complete_prefix(text: &str) -> &str {
-    match text.rfind('\n') {
-        Some(i) => &text[..=i],
-        None => "",
-    }
-}
-
 /// GUI 增量读取：从字节偏移 offset 起读取完整行，返回 (新偏移, 新行)。
 /// 文件被轮转（长度小于 offset）时返回 offset=0 + 轮转提示行，调用方据此重置。
+/// ★ 偏移必须按原始字节推进：from_utf8_lossy 会把非法字节替换成 3 字节的 U+FFFD
+/// （GBK 日志每 2 字节膨胀 3 字节），用替换后字符串长度算偏移会持续漂移，
+/// 漂移超过文件长度就被误判为「已轮转」——周期性重置正是这个原因。
 pub fn read_since(path: &Path, offset: u64) -> Result<(u64, Vec<String>), String> {
     if !path.exists() {
         return Ok((offset, vec![]));
@@ -228,10 +252,14 @@ pub fn read_since(path: &Path, offset: u64) -> Result<(u64, Vec<String>), String
     f.seek(SeekFrom::Start(offset)).ok();
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).map_err(|e| format!("读取日志失败: {}", e))?;
-    let text = String::from_utf8_lossy(&buf);
-    let complete = complete_prefix(&text);
-    let new_off = offset + complete.len() as u64;
-    Ok((new_off, complete.lines().map(|s| s.to_string()).collect()))
+    // 只消费到最后一个 \n（原始字节位）；半行（可能是被截断的多字节字符）留给下一轮
+    let cut = match buf.iter().rposition(|&b| b == b'\n') {
+        Some(i) => i + 1,
+        None => 0,
+    };
+    let new_off = offset + cut as u64;
+    let text = String::from_utf8_lossy(&buf[..cut]);
+    Ok((new_off, text.lines().map(|s| s.to_string()).collect()))
 }
 
 /// 跟读日志：先输出最后 n 行（进度行被过滤），之后每 300ms 检查增量；
@@ -271,11 +299,14 @@ pub fn follow(path: &Path, n: usize, should_stop: &dyn Fn() -> bool) -> Result<(
                 if f.seek(SeekFrom::Start(pos)).is_ok() {
                     let mut buf = Vec::new();
                     if f.read_to_end(&mut buf).is_ok() {
-                        let text = String::from_utf8_lossy(&buf);
-                        let complete = complete_prefix(&text);
-                        // ★ 只推进到完整行末尾：半行留给下一轮（原实现推进整个 buf 会永久丢半行）
-                        pos += complete.len() as u64;
-                        for l in complete.lines() {
+                        // ★ 同 read_since：按原始字节切完整行，lossy 只用于展示（防 GBK 偏移漂移）
+                        let cut = match buf.iter().rposition(|&b| b == b'\n') {
+                            Some(i) => i + 1,
+                            None => 0,
+                        };
+                        pos += cut as u64;
+                        let text = String::from_utf8_lossy(&buf[..cut]);
+                        for l in text.lines() {
                             if InlineRefresher::is_progress(l) {
                                 if tty {
                                     inl.refresh(&InlineRefresher::summarize(l));
