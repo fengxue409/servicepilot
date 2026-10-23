@@ -840,6 +840,161 @@ function phEmpty(text) {
   return d;
 }
 
+// ---------------- 首页端口检测（TCP 监听占用 + 清理） ----------------
+// 局部 DOM 构建辅助：el(标签, 文本, 类名)
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+async function loadPhPorts() {
+  const body = $("ph-ports");
+  body.innerHTML = "";
+  body.appendChild(phEmpty("检测中…"));
+  // 注意：不清结果区（ph-port-result）——renderPortResult 填完反馈后马上会调本函数刷新列表，
+  // 在这里隐藏会瞬间抹掉刚生成的清理结果
+  try {
+    const owners = await invoke("list_ports");
+    renderPhPorts(owners);
+  } catch (e) {
+    body.innerHTML = "";
+    body.appendChild(phEmpty("检测失败：" + e));
+  }
+}
+
+// 本项目配置的端口 → 配置它的服务 id 列表（卡片过滤与行内标注共用）
+function projectPortMap() {
+  const pid = state.projectHome;
+  const map = new Map();
+  for (const r of state.rows) {
+    if (r.proj_id === pid && r.port) {
+      const p = Number(r.port);
+      if (!map.has(p)) map.set(p, []);
+      map.get(p).push(r.id);
+    }
+  }
+  return map;
+}
+
+function renderPhPorts(owners) {
+  const mine = projectPortMap();
+  // 项目视图：只展示本项目各服务配置的端口——list_ports 仍是全量枚举
+  // （netstat 一次拿全，供手动清理兜底），但渲染层按配置端口过滤，
+  // 系统与无关端口不进列表；已配置但当前空闲的端口显示「空闲」行
+  const owned = owners.filter((o) => mine.has(o.port));
+  state.phPorts = owned; // 一键清理只作用于展示中的占用项
+  const body = $("ph-ports");
+  body.innerHTML = "";
+  const count = $("ph-port-count");
+  count.hidden = mine.size === 0;
+  count.textContent = `占用 ${owned.length} 项 / 配置 ${mine.size} 端口`;
+  if (!mine.size) {
+    body.appendChild(phEmpty("本项目没有服务配置监听端口（编辑服务配置端口后，这里只检测这些端口）"));
+    return;
+  }
+  const head = document.createElement("div");
+  head.className = "port-row port-head";
+  head.append(el("span", "端口号"), el("span", "PID"), el("span", "进程"), el("span", ""));
+  body.appendChild(head);
+  for (const o of owned) {
+    const row = document.createElement("div");
+    row.className = "port-row";
+    // 端口号与服务名徽标分属两个内层 span：列宽不够时各自省略号截断，
+    // 徽标不会溢出压到相邻 PID 列（全名保留在 title 里悬停可看）
+    const num = el("span", "", "port-num mono");
+    num.appendChild(el("span", String(o.port), "port-plain"));
+    for (const sid of mine.get(o.port)) {
+      const badge = el("em", sid, "port-badge");
+      badge.title = `本项目服务 ${sid} 配置的端口`;
+      num.appendChild(badge);
+    }
+    const name = el("span", o.name, "port-name");
+    name.title = o.name;
+    row.append(num, el("span", String(o.pid), "mono"), name);
+    const kill = document.createElement("button");
+    kill.className = "btn btn-ghost btn-sm";
+    kill.textContent = "清理";
+    kill.title = `强制结束 ${o.name} (PID ${o.pid})，释放端口 ${o.port}`;
+    kill.onclick = () => confirmPortKill([o]);
+    row.appendChild(kill);
+    body.appendChild(row);
+  }
+  // 已配置但当前空闲的端口：显示「空闲」行，让每个配置端口都有交代
+  const busy = new Set(owned.map((o) => o.port));
+  for (const [p, sids] of [...mine].sort((a, b) => a[0] - b[0])) {
+    if (busy.has(p)) continue;
+    const row = document.createElement("div");
+    row.className = "port-row port-free";
+    const num = el("span", "", "port-num mono");
+    const badge = el("em", sids.join("/"), "port-badge");
+    badge.title = `本项目服务 ${sids.join("/")} 配置的端口`;
+    num.append(el("span", String(p), "port-plain"), badge);
+    row.append(num, el("span", "—"), el("span", "空闲"));
+    body.appendChild(row);
+  }
+}
+
+// 确认 → 执行清理 → 结果反馈（行内清理与一键清理共用；后端会拒绝系统保留 PID）
+function confirmPortKill(targets) {
+  const desc = [...new Map(targets.map((t) => [t.pid, t])).values()]
+    .map((t) => `${t.name}（PID ${t.pid}${t.port ? "，端口 " + t.port : ""}）`)
+    .join("、");
+  confirmBox(`确定强制结束以下进程？\n${desc}\n\n进程内未保存的数据将丢失，被清理的服务需重新启动。`, async () => {
+    await runPortKill([...new Set(targets.map((t) => t.pid))]);
+  });
+}
+
+async function runPortKill(pids) {
+  try {
+    const outcomes = await invoke("kill_pids", { pids });
+    renderPortResult(outcomes);
+    const okN = outcomes.filter((o) => o.ok).length;
+    const failN = outcomes.length - okN;
+    if (failN === 0) toast(`已结束 ${okN} 个进程`);
+    else toast(`清理完成：${okN} 成功 / ${failN} 失败`, okN === 0);
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+function renderPortResult(outcomes) {
+  const box = $("ph-port-result");
+  box.hidden = false;
+  box.innerHTML = "";
+  for (const o of outcomes) {
+    const line = el("div", `${o.ok ? "✓" : "✗"} ${o.name}（PID ${o.pid}）：${o.msg}`,
+      "port-result-line " + (o.ok ? "ok" : "fail"));
+    box.appendChild(line);
+  }
+  loadPhPorts(); // 清理后立即刷新占用列表
+}
+
+// 手动清理：输入端口号或 PID——能对上当前监听端口就按端口清（可能多进程），否则按 PID 清
+async function manualPortKill() {
+  const raw = $("ph-port-input").value.trim();
+  if (!/^\d+$/.test(raw)) {
+    toast("请输入数字端口号或 PID", true);
+    return;
+  }
+  const n = Number(raw);
+  let owners = [];
+  try {
+    owners = await invoke("list_ports");
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  const byPort = owners.filter((o) => o.port === n);
+  if (byPort.length) {
+    confirmPortKill(byPort);
+    return;
+  }
+  const byPid = owners.find((o) => o.pid === n);
+  confirmPortKill([{ pid: n, name: byPid ? byPid.name : "未知进程", port: null }]);
+}
+
 // 提交卡片构建（项目首页与「提交历史」弹窗共用）
 function buildCommitItem(c) {
   const item = document.createElement("div");
@@ -1047,6 +1202,20 @@ $("btn-chg-view").addEventListener("click", (e) => {
 
 $("ph-log-refresh").addEventListener("click", () => state.projectHome && loadPhCommits(state.projectHome));
 $("ph-status-refresh").addEventListener("click", () => state.projectHome && loadPhChanges(state.projectHome));
+// 端口检测：刷新 / 一键清理 / 手动清理（输入端口号或 PID，回车等同点击）
+$("ph-port-refresh").addEventListener("click", loadPhPorts);
+$("btn-port-kill-all").addEventListener("click", () => {
+  const owners = state.phPorts || [];
+  if (!owners.length) {
+    toast("本项目没有占用中的端口", true);
+    return;
+  }
+  confirmPortKill(owners);
+});
+$("btn-port-kill-manual").addEventListener("click", manualPortKill);
+$("ph-port-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") manualPortKill();
+});
 
 // ---------------- 忽略规则：在线编辑 + 右键快速排除 ----------------
 let igProj = null; // 编辑器当前针对的项目

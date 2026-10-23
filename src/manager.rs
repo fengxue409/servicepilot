@@ -338,6 +338,11 @@ impl Manager {
         if parts.is_empty() {
             return Err(format!("启动命令为空"));
         }
+        // 启动前端口预检（仅本服务配置的端口，不做全系统扫描）：被占即快速失败
+        // 并给出占用进程，避免 spawn 后 bind 失败、等就绪超时才报错
+        if let Some(p) = cfg.port {
+            crate::ports::ensure_free(p, &key.display())?;
+        }
         // 工作目录提前解析：构建命令与启动命令共用；不存在先拦截（避免白构建一轮才报错）
         let wd = if !cfg.workdir.trim().is_empty() {
             let wd = PathBuf::from(cfg.workdir.trim());
@@ -872,6 +877,29 @@ mod build_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join("svc.log")
+    }
+
+    #[test]
+    fn start_cfg_fails_fast_when_port_busy() {
+        // 端口被占：start_cfg 在 spawn 前快速失败（预检单点生效），不拉起进程
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tmp_log("busy");
+        let mut mgr = Manager::new();
+        let mut cfg = build_cfg("", None);
+        cfg.port = Some(port);
+        let key = ServiceKey::new("p-busy", "s");
+        let e = mgr.start_cfg(&cfg, &dir, &key).unwrap_err();
+        assert!(
+            e.contains("启动前端口检测") && e.contains("占用"),
+            "应报端口占用且在 spawn 前: {e}"
+        );
+        assert!(!mgr.running.contains_key(&key), "预检失败不应 spawn 进程");
+        drop(listener);
+        // 端口释放后不再报占用（command 程序不存在会报别的错，但绝不该是端口占用）
+        let e2 = mgr.start_cfg(&cfg, &dir, &key).unwrap_err();
+        assert!(!e2.contains("占用"), "端口已释放不应再报占用: {e2}");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -341,6 +341,37 @@ fn scan_classpath(workdir: String) -> Result<Vec<servicepilot::manager::CpEntry>
     Ok(servicepilot::manager::scan_classpath(&root))
 }
 
+/// 枚举当前 TCP 监听端口及占用进程（首页「端口检测」卡）
+#[tauri::command]
+fn list_ports() -> Result<Vec<servicepilot::ports::PortOwner>, String> {
+    servicepilot::ports::list_listening()
+}
+
+/// 强制结束一组进程（一键清理 / 手动按 PID 清理）；逐条结果供前端实时反馈
+#[tauri::command]
+fn kill_pids(pids: Vec<u32>) -> Result<Vec<servicepilot::ports::KillOutcome>, String> {
+    // 名称由后端现查（前端只传 PID，避免篡改显示名导致确认弹窗误导）
+    let owners = servicepilot::ports::list_listening().unwrap_or_default();
+    let targets: Vec<(u32, String)> = pids
+        .iter()
+        .map(|pid| {
+            let name = owners
+                .iter()
+                .find(|o| o.pid == *pid)
+                .map(|o| o.name.clone())
+                .unwrap_or_else(|| "未知进程".into());
+            (*pid, name)
+        })
+        .collect();
+    Ok(servicepilot::ports::kill_pids(&targets))
+}
+
+/// 释放指定端口（手动按端口清理）：先查监听进程再强制结束
+#[tauri::command]
+fn kill_port(port: u16) -> Result<Vec<servicepilot::ports::KillOutcome>, String> {
+    servicepilot::ports::kill_port(port)
+}
+
 #[tauri::command]
 fn delete_service(state: tauri::State<AppState>, key: String) -> Result<(), String> {
     let k = key_of(&key)?;
@@ -916,6 +947,9 @@ fn main() {
             save_service,
             delete_service,
             scan_classpath,
+            list_ports,
+            kill_pids,
+            kill_port,
             delete_project,
             clone_project,
             clone_service,

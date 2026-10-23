@@ -232,13 +232,14 @@ pub fn start_project(
     let order = planned_order(proj)?;
     check_ports(proj)?;
 
-    // 端口被外部程序占用的预检：目标服务没在跑、端口却已被监听
+    // 端口被外部程序占用的预检：目标服务没在跑、端口却已被监听。
+    // 复用单服务预检（ensure_free）保证警告文案一致（含占用进程名与 PID）
     for s in &proj.services {
         let Some(p) = s.port else { continue };
         let key = ServiceKey::new(proj_id, &s.id);
         let running = matches!(mgr.state_of(&key), Some((RunState::Running, _, _)));
-        if !running && TcpStream::connect(("127.0.0.1", p)).is_ok() {
-            return Err(format!("端口 {p} 已被其他程序占用（服务 \"{}\" 无法就绪），请先释放端口或修改配置", s.id));
+        if !running {
+            crate::ports::ensure_free(p, &key.display())?;
         }
     }
 

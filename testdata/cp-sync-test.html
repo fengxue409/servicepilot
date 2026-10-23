@@ -8,6 +8,10 @@
   <script>
     // 防主题闪烁：用 localStorage 预应用上次主题（权威值仍在后端 settings.json）
     try { const t = localStorage.getItem("sp-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+    // 消除 WebView2 首帧白闪：app.css 加载/解析完成前先按主题铺底色
+    // （窗口出现 → CSS 生效之间是浏览器默认白底，暗色主题下尤其刺眼）
+    document.documentElement.style.background =
+      document.documentElement.dataset.theme === "light" ? "#eef1f6" : "#0d1220";
   </script>
 </head>
 <body>
@@ -71,6 +75,19 @@
               <button class="btn btn-primary btn-sm" id="btn-ph-commit-push" title="提交选中文件后推送到远程（Git）">提交并推送</button>
             </div>
           </div>
+        </div>
+        <!-- 端口检测：只检测本项目各服务配置的端口（占用显示端口号/进程/PID，空闲端口单列一行），支持一键与手动清理 -->
+        <div class="ph-card ph-ports-card">
+          <div class="ph-card-head"><span>端口检测</span>
+            <span class="ph-sel-count" id="ph-port-count" hidden></span>
+            <span class="ph-spacer"></span>
+            <input id="ph-port-input" class="ph-port-input" placeholder="端口号或 PID" />
+            <button class="btn btn-ghost btn-sm" id="btn-port-kill-manual" title="清理指定端口或 PID 的占用进程（不限于列表内端口）">清理</button>
+            <button class="btn btn-ghost btn-sm" id="btn-port-kill-all" title="强制结束列表中全部占用进程（本项目端口）">一键清理</button>
+            <button class="btn btn-ghost btn-sm" id="ph-port-refresh" title="重新检测端口占用">刷新</button>
+          </div>
+          <div class="ph-body" id="ph-ports"><div class="ph-empty">（加载中…）</div></div>
+          <div class="ph-port-result" id="ph-port-result" hidden></div>
         </div>
         <div class="ph-logs" id="ph-logs"></div>
       </section>

@@ -529,7 +529,80 @@ body {
 
 .modal-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 
-.confirm-text { color: var(--text); font-size: 13.5px; line-height: 1.7; }
+.confirm-text { color: var(--text); font-size: 13.5px; line-height: 1.7; white-space: pre-line; }
+
+/* ---------- 首页端口检测卡 ---------- */
+.ph-ports-card { height: 340px; }
+.ph-ports-card .ph-sel-count { margin-left: 0; } /* 计数紧跟标题，右侧留白交给 spacer */
+.ph-port-input {
+  width: 128px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.port-row {
+  display: grid;
+  grid-template-columns: 130px 90px 1fr 64px;
+  gap: 10px;
+  align-items: center;
+  padding: 5px 2px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13px;
+}
+/* grid 定宽轨道不会推挤内容，长内容会叠画到相邻列——全部子项允许收缩 */
+.port-row > * { min-width: 0; }
+.port-row:last-child { border-bottom: none; }
+.port-head {
+  color: var(--dim);
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 400;
+}
+/* 端口号 + 服务名徽标同行：flex 收缩，超宽时各自省略号截断（全名在 title） */
+.port-num {
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+}
+.port-plain {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.port-badge {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--green);
+  background: var(--green-pill-bg);
+  border: 1px solid var(--green-pill-border);
+  border-radius: 8px;
+  padding: 0 6px;
+  margin-left: 6px;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.port-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
+.port-row .btn { justify-self: end; }
+/* 已配置但当前空闲的端口：整行弱化显示（第 2/3 列显示 — 与「空闲」） */
+.port-row.port-free { color: var(--dim); }
+.port-row.port-free .port-num { color: var(--dim); }
+.ph-port-result {
+  border-top: 1px solid var(--border);
+  margin-top: 8px;
+  padding-top: 8px;
+  flex: none;
+  font-size: 12.5px;
+  font-family: var(--mono);
+  line-height: 1.8;
+}
+.port-result-line.ok { color: var(--green); }
+.port-result-line.fail { color: var(--red); }
 
 /* ---------- 设置 ---------- */
 .settings-list { display: flex; flex-direction: column; }
