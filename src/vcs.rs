@@ -51,13 +51,11 @@ pub fn log(workdir: &Path, vcs: &str, limit: u32) -> Result<Vec<CommitEntry>, St
 }
 
 pub fn status(workdir: &Path, vcs: &str) -> Result<Vec<FileChange>, String> {
-    let mut changes = match vcs {
+    let changes = match vcs {
         "git" => git_status(workdir)?,
         "svn" => svn_status(workdir)?,
         other => return Err(format!("未知版本控制系统类型: {other}")),
     };
-    // 应用管理的忽略文件自身默认排除：不进待提交列表，规则才能静默生效
-    changes.retain(|c| c.path != ".gitignore" && c.path != ".svnignore");
     Ok(changes)
 }
 
@@ -592,7 +590,7 @@ mod tests {
         for chunk in sample.split("<logentry").skip(1) {
             let revision = chunk.split("revision=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?").to_string();
             let author = xml_tag_text(chunk, "author").unwrap_or("").to_string();
-            let date = xml_tag_text(chunk, "date").unwrap_or("").to_string();
+            let _date = xml_tag_text(chunk, "date").unwrap_or("").to_string();
             let message = xml_unescape(xml_tag_text(chunk, "msg").unwrap_or("")).to_string();
             let mut files = Vec::new();
             if let Some(sec) = chunk.split("<paths>").nth(1).map(|s| match s.find("</paths>") {
@@ -779,22 +777,6 @@ mod tests {
         assert!(append_ignore(p, "git", "c.log").unwrap());
         assert!(dir.join(".gitignore").exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn status_hides_ignore_files_themselves() {
-        // 应用管理的忽略文件自身默认排除（规则静默生效的前提）
-        let changes = vec![
-            FileChange { action: "?".into(), path: ".svnignore".into() },
-            FileChange { action: "?".into(), path: ".gitignore".into() },
-            FileChange { action: "M".into(), path: "src\\main.rs".into() },
-        ];
-        let kept: Vec<&str> = changes
-            .iter()
-            .map(|c| c.path.as_str())
-            .filter(|p| *p != ".gitignore" && *p != ".svnignore")
-            .collect();
-        assert_eq!(kept, vec!["src\\main.rs"]);
     }
 
     #[test]
