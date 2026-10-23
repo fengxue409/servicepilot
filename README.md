@@ -60,6 +60,18 @@ cd src-tauri && cargo build --release  # 产物: src-tauri/target/release/servic
 - **一键启动/停止**：鼠标悬停左侧项目行，出现 ▶ / ■ 按钮——按依赖顺序启动全部服务
   （端口就绪等待、失败自动回滚），停止按依赖逆序；服务弹窗支持配置就绪端口、
   依赖服务、启动顺序、就绪等待
+- **启动前自动构建**：服务可配置构建命令（如 `mvn clean package -DskipTests`），
+  每次启动（含一键启动/重启）前自动执行——构建输出写入该服务日志，退出码非 0
+  或超时（默认 600 秒，可调）则不启动；Spring Boot 等「先打包再 java -jar」
+  场景一条配置即闭环
+- **服务编辑可视化**：编辑弹窗 780px 双列布局；环境变量以行式表格编辑
+  （逐条增删改，告别手敲 K=V）；classpath 通过环境变量 `CLASSPATH` 行的
+  值单元格点击唤起**二级窗口**编辑——行式条目列表，支持模糊筛选（子序列
+  匹配，输错/省略字符也能定位）与折叠收起，可手动「+ 添加条目」或「自动
+  扫描工作目录 jar」（结果按目录分组弹出勾选面板，三列对齐，已配置条目
+  自动勾选、可取消；关键字筛选、全选/清空、按类型全选 classes / jar 均
+  先筛后选），确定后写回 `CLASSPATH` 环境变量（单一配置入口），条目非空
+  时启动自动注入 `CLASSPATH` 环境变量
 - **克隆**：项目行 ⧉（克隆整个项目含全部服务）、选中服务后顶栏「克隆」（克隆单个服务）——
   新条目 id 自动取 `原名-copy / -copy2 / …`，名称加「副本」后缀，运行态不复制（默认停止）；
   CLI 对应 `proj clone` / `svc clone`
@@ -72,7 +84,7 @@ cd src-tauri && cargo build --release  # 产物: src-tauri/target/release/servic
   各服务运行日志卡（可放大全屏）。待提交变更支持**平铺列表 / 树形目录**双视图（切换保留勾选，
   目录行可折叠并批量勾选其下文件）；按工作区根的 `.gitignore` / `.svnignore`
   过滤未纳管（?）条目（支持 `*`、`**`、`?` 通配、`#` 注释、尾 `/` 仅目录、行首 `/` 锚定根；
-  已纳管的 M/A/D 条目不受影响，避免漏提交）；两个忽略文件自身默认排除，不出现在列表里；
+  已纳管的 M/A/D 条目不受影响，避免漏提交）；
   「忽略规则」按钮可在线查看/编辑/保存（SVN 对应 .svnignore、Git 对应 .gitignore），
   保存立即生效；右键任意变更行弹出排除菜单——**精确排除 / 同名文件（任意层级）/
   同扩展名（\*.ext）/ 所在目录（其下全部）**四种模式按需选择，写入后即时刷新
@@ -181,7 +193,10 @@ ServicePilot> stop demo               # 一键停止（按依赖逆序）
           "port": 8080,
           "depends_on": [],
           "order": 0,
-          "wait_secs": null
+          "wait_secs": null,
+          "build_command": "mvn clean package -DskipTests",
+          "build_timeout_secs": null,
+          "classpath": ["D:/x/target/app.jar", "D:/x/target/lib/*"]
         },
         {
           "id": "frontend",

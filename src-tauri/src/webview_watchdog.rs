@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 
 use tauri::Manager;
 
-/// 前端心跳间隔（app.js 侧 setInterval 周期，须与 TIMEOUT 保持 1:5 余量）
-pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(3);
+// 前端心跳间隔 3 秒（app.js 侧 setInterval 周期，须与 TIMEOUT 保持 1:5 余量）
 /// 巡检周期
 const POLL_EVERY: Duration = Duration::from_secs(5);
 /// 无心跳超过该时长视为「无近期心跳」（5 个心跳周期）

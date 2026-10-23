@@ -7,7 +7,7 @@
 //! 调用方退出旧进程；遗留的 .old 与本次下载的临时目录在下次启动时清理。
 
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 pub const REPO_API: &str = "https://api.github.com/repos/fengxue409/servicepilot";
