@@ -162,6 +162,31 @@ mod tests {
     }
 
     #[test]
+    fn read_since_offset0_reads_only_tail_for_big_files() {
+        // 首读大文件（>1MB）只回读末尾 TAIL_READ_LIMIT：整文件读入会造成
+        // 启动后第一轮日志轮询界面未响应（reattach 遗留大日志的典型场景）
+        let dir = std::env::temp_dir().join(format!("sp-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.log");
+        let mut content = String::new();
+        for i in 0..60000 {
+            content.push_str(&format!("line-{i:05}-0123456789abcdefghij\n")); // ~1.5MB
+        }
+        std::fs::write(&p, &content).unwrap();
+        assert!(content.len() as u64 > TAIL_READ_LIMIT);
+        let (off, lines) = read_since(&p, 0).unwrap();
+        assert_eq!(off, content.len() as u64, "尾读后偏移应直接推进到文件长度");
+        assert!(lines.len() < 60000, "不应返回全量行数");
+        assert!(lines[0].starts_with("line-"), "尾读起点残行必须丢弃，首行须完整");
+        // 首读后增量照常：无新增
+        let (off2, lines2) = read_since(&p, off).unwrap();
+        assert_eq!(off2, off);
+        assert!(lines2.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn read_since_offset_never_drifts_on_invalid_utf8() {
         // GBK 字节（如中文 Windows 下 Java/mvn 输出）不是合法 UTF-8：
         // 旧实现用 from_utf8_lossy 后的字符串长度推进偏移，替换字符 U+FFFD
@@ -237,6 +262,11 @@ pub fn tail(path: &Path, n: usize) -> Result<Vec<String>, String> {
 /// ★ 偏移必须按原始字节推进：from_utf8_lossy 会把非法字节替换成 3 字节的 U+FFFD
 /// （GBK 日志每 2 字节膨胀 3 字节），用替换后字符串长度算偏移会持续漂移，
 /// 漂移超过文件长度就被误判为「已轮转」——周期性重置正是这个原因。
+/// offset=0（首读/轮转重置）时的全量读上限：超过只回读末尾 1MB。
+/// 没有上限时，重连遗留的大日志（构建输出动辄几 MB~几十 MB）会在启动后
+/// 第一轮日志轮询里整文件读入+序列化+IPC+前端解析，造成界面短时未响应。
+pub const TAIL_READ_LIMIT: u64 = 1024 * 1024;
+
 pub fn read_since(path: &Path, offset: u64) -> Result<(u64, Vec<String>), String> {
     if !path.exists() {
         return Ok((offset, vec![]));
@@ -248,8 +278,12 @@ pub fn read_since(path: &Path, offset: u64) -> Result<(u64, Vec<String>), String
     if len == offset {
         return Ok((offset, vec![]));
     }
+    // 首读 + 大文件：只回读末尾 TAIL_READ_LIMIT 字节（前端本就只展示尾部若干行，
+    // 中间内容被丢弃；new_offset 直接推进到 len，后续轮询照常增量）
+    let tail_mode = offset == 0 && len > TAIL_READ_LIMIT;
+    let start = if tail_mode { len - TAIL_READ_LIMIT } else { offset };
     let mut f = File::open(path).map_err(|e| format!("读取日志失败: {}", e))?;
-    f.seek(SeekFrom::Start(offset)).ok();
+    f.seek(SeekFrom::Start(start)).ok();
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).map_err(|e| format!("读取日志失败: {}", e))?;
     // 只消费到最后一个 \n（原始字节位）；半行（可能是被截断的多字节字符）留给下一轮
@@ -257,9 +291,13 @@ pub fn read_since(path: &Path, offset: u64) -> Result<(u64, Vec<String>), String
         Some(i) => i + 1,
         None => 0,
     };
-    let new_off = offset + cut as u64;
+    let new_off = if tail_mode { len } else { offset + cut as u64 };
     let text = String::from_utf8_lossy(&buf[..cut]);
-    Ok((new_off, text.lines().map(|s| s.to_string()).collect()))
+    let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+    if tail_mode && !lines.is_empty() {
+        lines.remove(0); // 起点落在行中间：首个残行不完整，丢弃
+    }
+    Ok((new_off, lines))
 }
 
 /// 跟读日志：先输出最后 n 行（进度行被过滤），之后每 300ms 检查增量；
