@@ -828,6 +828,8 @@ function renderProjectHome(pid) {
   }
   loadPhCommits(pid);
   loadPhChanges(pid);
+  // 错峰：netstat+tasklist 与两次 git 子进程错开拉起，避免冷启动瞬时并发突刺
+  setTimeout(loadPhPorts, 400);
   renderPhLogs(pid);
 }
 

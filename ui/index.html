@@ -8,6 +8,10 @@
   <script>
     // 防主题闪烁：用 localStorage 预应用上次主题（权威值仍在后端 settings.json）
     try { const t = localStorage.getItem("sp-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+    // 消除 WebView2 首帧白闪：app.css 加载/解析完成前先按主题铺底色
+    // （窗口出现 → CSS 生效之间是浏览器默认白底，暗色主题下尤其刺眼）
+    document.documentElement.style.background =
+      document.documentElement.dataset.theme === "light" ? "#eef1f6" : "#0d1220";
   </script>
 </head>
 <body>
