@@ -27,6 +27,17 @@ pub struct ServiceCfg {
     /// 端口就绪等待秒数（默认 30，仅 port 配置时生效）
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// 启动前构建命令（可选）：非空时启动服务前先同步执行（如 mvn package），
+    /// 退出码非 0 或超时则不启动；构建输出写入该服务日志
+    #[serde(default)]
+    pub build_command: String,
+    /// 构建超时秒数（默认 600，仅 build_command 非空时生效）
+    #[serde(default)]
+    pub build_timeout_secs: Option<u64>,
+    /// Classpath 条目（可选）：非空时启动时自动注入 CLASSPATH 环境变量
+    /// （Windows 分号连接，覆盖 env 同名项）；GUI 支持扫描工作区 jar 一键填充
+    #[serde(default)]
+    pub classpath: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -201,8 +212,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clone_id_rules() {
-        assert_eq!(unique_clone_id(&[], "app"), "app-copy");
+    fn service_cfg_backward_compat_without_build_fields() {
+        // 旧版本配置（无 build_command/build_timeout_secs）必须能解析，默认空=不构建
+        let old = r#"{"id":"a","name":"A","command":"java -jar x.jar"}"#;
+        let cfg: ServiceCfg = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.build_command, "");
+        assert_eq!(cfg.build_timeout_secs, None);
+        assert!(cfg.classpath.is_empty());
+        // 新字段序列化往返
+        let cfg2: ServiceCfg = serde_json::from_str(
+            r#"{"id":"b","name":"B","command":"c","build_command":"mvn package","build_timeout_secs":120}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg2.build_command, "mvn package");
+        assert_eq!(cfg2.build_timeout_secs, Some(120));
+    }
+
+    #[test]
+    fn clone_id_rules() {        assert_eq!(unique_clone_id(&[], "app"), "app-copy");
         assert_eq!(unique_clone_id(&["app-copy".into()], "app"), "app-copy2");
         assert_eq!(unique_clone_id(&["app-copy".into(), "app-copy2".into()], "app"), "app-copy3");
         // 冲突判定精确匹配，不影响相似 id
@@ -236,6 +263,9 @@ mod tests {
             depends_on: vec![],
             order,
             wait_secs: None,
+            build_command: String::new(),
+            build_timeout_secs: None,
+            classpath: vec![],
         }
     }
 

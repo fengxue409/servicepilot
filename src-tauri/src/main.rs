@@ -49,6 +49,14 @@ struct SvcRow {
     exit_code: Option<i32>,
     pid: Option<u32>,
     uptime: Option<i64>,
+    // 以下为编辑回填所需（此前缺失导致编辑服务时端口/依赖/顺序/等待被静默清空）
+    port: Option<u16>,
+    depends_on: Vec<String>,
+    order: i32,
+    wait_secs: Option<u64>,
+    build_command: String,
+    build_timeout_secs: Option<u64>,
+    classpath: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -117,6 +125,13 @@ fn build_overview(store: &Store, mgr: &mut Manager) -> OverviewDto {
                 exit_code,
                 pid,
                 uptime,
+                port: s.port,
+                depends_on: s.depends_on.clone(),
+                order: s.order,
+                wait_secs: s.wait_secs,
+                build_command: s.build_command.clone(),
+                build_timeout_secs: s.build_timeout_secs,
+                classpath: s.classpath.clone(),
             });
         }
     }
@@ -241,6 +256,9 @@ fn save_service(
     deps: Option<String>,
     order: Option<i32>,
     wait: Option<u64>,
+    build_command: Option<String>,
+    build_to: Option<u64>,
+    classpath: Option<Vec<String>>,
 ) -> Result<(), String> {
     let id = id.trim().to_string();
     let command = command.trim().to_string();
@@ -268,6 +286,15 @@ fn save_service(
         }
     }
     let wait_secs = wait.filter(|_| port.is_some());
+    let build_command = build_command.unwrap_or_default().trim().to_string();
+    // 构建超时仅在配置了构建命令时生效（与 wait/port 的联动语义一致）
+    let build_timeout_secs = build_to.filter(|_| !build_command.is_empty());
+    let classpath: Vec<String> = classpath
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let cfg = ServiceCfg {
         id: id.clone(),
         name: if name.trim().is_empty() { id.clone() } else { name.trim().to_string() },
@@ -278,6 +305,9 @@ fn save_service(
         depends_on,
         order: order.unwrap_or(0),
         wait_secs,
+        build_command,
+        build_timeout_secs,
+        classpath,
     };
     let mut store = state.store.lock().unwrap();
     let p = store.find_project_mut(&proj).ok_or_else(|| format!("未找到项目 \"{}\"", proj))?;
@@ -294,6 +324,21 @@ fn save_service(
         }
     }
     store.save()
+}
+
+/// 扫描工作目录的 classpath 候选条目（*.jar 与 classes 目录，深度≤3，跳过
+/// 点开头隐藏目录与 node_modules）。GUI「自动扫描」按钮调用，结果由前端
+/// 分组勾选后填充；size/mtime 供列表对齐展示。
+#[tauri::command]
+fn scan_classpath(workdir: String) -> Result<Vec<servicepilot::manager::CpEntry>, String> {
+    let root = std::path::PathBuf::from(workdir.trim());
+    if workdir.trim().is_empty() {
+        return Err("请先填写工作目录，再执行自动扫描".into());
+    }
+    if !root.is_dir() {
+        return Err(format!("工作目录不存在: {}", workdir.trim()));
+    }
+    Ok(servicepilot::manager::scan_classpath(&root))
 }
 
 #[tauri::command]
@@ -870,6 +915,7 @@ fn main() {
             edit_project,
             save_service,
             delete_service,
+            scan_classpath,
             delete_project,
             clone_project,
             clone_service,
@@ -1013,8 +1059,8 @@ mod tests {
     fn empty_service_project_still_listed() {
         let mut store = Store { path: PathBuf::from("unused"), data: ConfigData::default(), warning: None };
         store.data.projects.push(Project {
-            id: "ttv3".into(),
-            name: "头条V3".into(),
+            id: "app1".into(),
+            name: "演示应用".into(),
             remark: String::new(),
             services: vec![],
             workdir: None,
@@ -1033,13 +1079,16 @@ mod tests {
                 depends_on: vec![],
                 order: 0,
                 wait_secs: None,
+                build_command: String::new(),
+                build_timeout_secs: None,
+                classpath: vec![],
             }],
             workdir: None,
         });
         let mut mgr = Manager::new();
         let ov = build_overview(&store, &mut mgr);
         assert_eq!(ov.projects.len(), 2, "空服务项目也必须出现在项目列表");
-        assert!(ov.projects.iter().any(|p| p.id == "ttv3"));
+        assert!(ov.projects.iter().any(|p| p.id == "app1"));
         assert_eq!(ov.services.len(), 1, "只有 demo 项目的服务产生服务行");
         assert_eq!(ov.services[0].proj_id, "demo");
     }

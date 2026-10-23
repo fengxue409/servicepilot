@@ -419,6 +419,9 @@ pub fn svc_add(ctx: &mut Ctx, args: &[String]) {
             depends_on,
             order,
             wait_secs,
+            build_command: String::new(),
+            build_timeout_secs: None,
+            classpath: vec![],
         });
     save(ctx);
     let hint = if has_dep_cfg {

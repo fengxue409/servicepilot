@@ -370,6 +370,9 @@ mod tests {
             depends_on: deps.iter().map(|s| s.to_string()).collect(),
             order,
             wait_secs: None,
+            build_command: String::new(),
+            build_timeout_secs: None,
+            classpath: vec![],
         }
     }
 

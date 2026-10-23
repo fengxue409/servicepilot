@@ -236,6 +236,37 @@ fn state_path(data_dir: &Path) -> PathBuf {
 
 // ---------------- Manager ----------------
 
+/// 解析可执行文件：Windows 的 CreateProcess 只自动补 .exe，不会补 .cmd/.bat——
+/// `mvn`/`npm` 这类批处理包装（实际文件 mvn.cmd/npm.cmd）会报「程序不存在」。
+/// 无路径分隔符且无扩展名时，逐个 PATH 目录尝试 补 .exe/.cmd/.bat；
+/// 找不到原样返回（交给 spawn 报错，提示信息里给出全路径写法建议）。
+/// 拆出 _in 变体便于单测（不污染进程级 PATH）。
+#[cfg(windows)]
+pub fn resolve_program(prog: &str) -> String {
+    if prog.contains('\\') || prog.contains('/') || Path::new(prog).extension().is_some() {
+        return prog.to_string();
+    }
+    resolve_program_in(prog, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+#[cfg(windows)]
+fn resolve_program_in(prog: &str, path_var: &std::ffi::OsStr) -> String {
+    for dir in std::env::split_paths(path_var) {
+        for ext in ["exe", "cmd", "bat"] {
+            let cand = dir.join(format!("{prog}.{ext}"));
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    prog.to_string()
+}
+
+#[cfg(not(windows))]
+pub fn resolve_program(prog: &str) -> String {
+    prog.to_string()
+}
+
 impl Manager {
     pub fn new() -> Manager {
         Manager { running: HashMap::new() }
@@ -293,7 +324,8 @@ impl Manager {
         self.start_cfg(&cfg, data_dir, key)
     }
 
-    /// 按给定配置启动服务（编排用：proj 已克隆，避免长时间持有 store 锁）
+    /// 按给定配置启动服务（编排用：proj 已克隆，避免长时间持有 store 锁）。
+    /// 配置了 build_command 时先同步执行构建，失败/超时则服务不启动。
     pub fn start_cfg(&mut self, cfg: &ServiceCfg, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
         self.poll();
         if let Some(r) = self.running.get(key) {
@@ -306,17 +338,41 @@ impl Manager {
         if parts.is_empty() {
             return Err(format!("启动命令为空"));
         }
-        let mut cmd = Command::new(&parts[0]);
-        cmd.args(&parts[1..]).stdin(Stdio::null());
-        if !cfg.workdir.trim().is_empty() {
+        // 工作目录提前解析：构建命令与启动命令共用；不存在先拦截（避免白构建一轮才报错）
+        let wd = if !cfg.workdir.trim().is_empty() {
             let wd = PathBuf::from(cfg.workdir.trim());
             if !wd.is_dir() {
                 return Err(format!("工作目录不存在: {}", wd.display()));
             }
-            cmd.current_dir(&wd);
+            Some(wd)
+        } else {
+            None
+        };
+
+        // 日志文件：启动前检查轮转；构建输出与运行日志同文件（按时间线连续可读）
+        let log_file = Self::log_path(data_dir, key);
+        if let Some(parent) = log_file.parent() {
+            fs::create_dir_all(parent).ok();
+        }
+        logsink::rotate_if_big(&log_file);
+
+        if !cfg.build_command.trim().is_empty() {
+            run_build(cfg, wd.as_deref(), &log_file)?;
+        }
+
+        let mut cmd = Command::new(resolve_program(&parts[0]));
+        cmd.args(&parts[1..]).stdin(Stdio::null());
+        if let Some(wd) = &wd {
+            cmd.current_dir(wd);
         }
         for (k, v) in &cfg.env {
             cmd.env(k, v);
+        }
+        // classpath 条目非空时注入 CLASSPATH（java 默认读取该变量）；
+        // 在 env 之后设置 ⇒ 确定性覆盖 env 同名项
+        if !cfg.classpath.is_empty() {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            cmd.env("CLASSPATH", cfg.classpath.join(sep));
         }
 
         // Windows：抑制子进程控制台窗口。GUI 主程序无控制台，java/node 等控制台程序
@@ -328,12 +384,6 @@ impl Manager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        // 日志文件：启动前检查轮转，然后以追加模式交给子进程
-        let log_file = Self::log_path(data_dir, key);
-        if let Some(parent) = log_file.parent() {
-            fs::create_dir_all(parent).ok();
-        }
-        logsink::rotate_if_big(&log_file);
         let out = OpenOptions::new().create(true).append(true).open(&log_file)
             .map_err(|e| format!("打开日志文件失败 {}: {}", log_file.display(), e))?;
         let err = OpenOptions::new().create(true).append(true).open(&log_file)
@@ -349,7 +399,11 @@ impl Manager {
         }
 
         let child = cmd.spawn().map_err(|e| {
-            let hint = if e.kind() == std::io::ErrorKind::NotFound { "（程序不存在或不在 PATH 中）" } else { "" };
+            let hint = if e.kind() == std::io::ErrorKind::NotFound {
+                "（程序不存在或不在 PATH 中；mvn/npm 等批处理命令须写全路径，如 D:/Maven/bin/mvn.cmd，或将其目录加入系统 PATH 后重启本工具）"
+            } else {
+                ""
+            };
             format!("启动失败: {} {}", e, hint)
         })?;
         let pid = child.id();
@@ -576,6 +630,159 @@ impl Manager {
     }
 }
 
+// ---------------- Classpath 扫描（GUI 一键填充用） ----------------
+
+/// 扫描候选条目：路径 + 元数据（大小/修改时间供 GUI 列表对齐展示，取不到为 None）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CpEntry {
+    pub path: String,
+    pub size: Option<u64>,
+    /// Unix 秒
+    pub mtime: Option<i64>,
+}
+
+fn cp_entry(p: &Path) -> CpEntry {
+    let path = p.to_string_lossy().replace('\\', "/");
+    match fs::metadata(p) {
+        Ok(m) => CpEntry {
+            size: m.is_file().then_some(m.len()),
+            mtime: m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)),
+            path,
+        },
+        Err(_) => CpEntry { path, size: None, mtime: None },
+    }
+}
+
+/// 扫描 classpath 候选条目：root 下深度 ≤3 的 *.jar 文件与名为 classes 的输出目录
+/// （如 target/classes、build/classes）。跳过所有点开头的隐藏目录与 node_modules；
+/// 上限 300 条；路径统一 / 分隔，按字典序（同目录条目天然连续，前端分组即此顺序）。
+/// 深度口径：root 本身 = 0，root/target = 1，root/target/lib = 2，root/target/lib/sub = 3。
+pub fn scan_classpath(root: &Path) -> Vec<CpEntry> {
+    const MAX: usize = 300;
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<CpEntry>) {
+        if depth > 3 || out.len() >= MAX {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // 点开头目录（.git/.svn/.idea/.xxx 等一切隐藏目录）与 node_modules 一律不进
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                if name == "classes" && depth >= 1 {
+                    out.push(cp_entry(&p));
+                    continue; // classes 目录本身作为条目，不再深入
+                }
+                walk(&p, depth + 1, out);
+            } else if name.to_ascii_lowercase().ends_with(".jar") {
+                out.push(cp_entry(&p));
+            }
+            if out.len() >= MAX {
+                return;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, 0, &mut out);
+    // 纯字典序：目录 D 的子条目共享前缀 "D/"，字典序下必然连续——
+    // 前端选择面板按扫描顺序分组渲染，此顺序即分组顺序（旧版按路径长度排，
+    // 不同目录的条目交错穿插，导致面板分组与条目展示错乱）
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+// ---------------- 启动前构建（可选功能） ----------------
+
+/// 追加一行到日志（失败静默：日志写不进去不该拦住错误上报）
+fn append_log_line(log_file: &Path, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file) {
+        use std::io::Write as _;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 启动前构建：在服务工作目录同步执行 cfg.build_command，stdout/stderr 追加进服务日志。
+/// 退出码非 0 或超时（cfg.build_timeout_secs 覆盖，默认 600 秒）→ kill 并返回 Err，
+/// 调用方据此不启动服务。成功返回耗时秒数。
+/// 设计为自由函数：CLI/GUI/一键启动共用 start_cfg 单点生效；不挂 Job Object
+///（同步等待、随构建结束回收，工具进程退出最多遗留一个孤儿构建进程）。
+pub fn run_build(cfg: &ServiceCfg, wd: Option<&Path>, log_file: &Path) -> Result<u64, String> {
+    let command = cfg.build_command.trim();
+    let parts = util::split_command(command);
+    if parts.is_empty() {
+        return Err("构建命令为空".into());
+    }
+    let mut cmd = Command::new(resolve_program(&parts[0]));
+    cmd.args(&parts[1..]).stdin(Stdio::null());
+    if let Some(wd) = wd {
+        cmd.current_dir(wd);
+    }
+    for (k, v) in &cfg.env {
+        cmd.env(k, v);
+    }
+    // 与服务启动一致：GUI 无控制台，构建命令（npm.cmd 经 cmd.exe）也不能弹黑窗
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = OpenOptions::new().create(true).append(true).open(log_file)
+        .map_err(|e| format!("打开日志文件失败 {}: {}", log_file.display(), e))?;
+    let err = OpenOptions::new().create(true).append(true).open(log_file)
+        .map_err(|e| format!("打开日志文件失败 {}: {}", log_file.display(), e))?;
+    cmd.stdout(Stdio::from(out));
+    cmd.stderr(Stdio::from(err));
+
+    let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+    append_log_line(log_file, &format!("\r\n[ServicePilot] {stamp} 启动前构建开始: {command}\r\n"));
+
+    let timeout = cfg.build_timeout_secs.unwrap_or(600).max(1);
+    let t0 = std::time::Instant::now();
+    let mut child = cmd.spawn().map_err(|e| {
+        let hint = if e.kind() == std::io::ErrorKind::NotFound {
+            "（程序不存在或不在 PATH 中；mvn/npm 等批处理命令须写全路径，如 D:/Maven/bin/mvn.cmd，或将其目录加入系统 PATH 后重启本工具）"
+        } else {
+            ""
+        };
+        append_log_line(log_file, &format!("[ServicePilot] 构建命令启动失败: {e}{hint}\r\n"));
+        format!("构建命令启动失败: {} {}", e, hint)
+    })?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let secs = t0.elapsed().as_secs();
+                return if status.success() {
+                    append_log_line(log_file, &format!("[ServicePilot] 构建完成（耗时 {secs} 秒）\r\n"));
+                    Ok(secs)
+                } else {
+                    let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into());
+                    append_log_line(log_file, &format!("[ServicePilot] 构建失败（退出码 {code}），服务不启动\r\n"));
+                    Err(format!("启动前构建失败（退出码 {code}），服务未启动，详见日志"))
+                };
+            }
+            Ok(None) => {
+                if t0.elapsed().as_secs() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait(); // 回收，防僵尸
+                    append_log_line(log_file, &format!("[ServicePilot] 构建超时（{timeout} 秒上限），服务不启动\r\n"));
+                    return Err(format!("启动前构建超时（{timeout} 秒上限），服务未启动"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => return Err(format!("构建进程等待失败: {e}")),
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod exit_sweep_tests {
     use super::*;
@@ -603,6 +810,9 @@ mod exit_sweep_tests {
                 depends_on: vec![],
                 order: 0,
                 wait_secs: None,
+                build_command: String::new(),
+                build_timeout_secs: None,
+                classpath: vec![],
             }],
             workdir: None,
         });
@@ -631,5 +841,162 @@ mod exit_sweep_tests {
         let job = mgr.arm_exit_job();
         assert!(job != 0, "kill-on-close Job 创建失败");
         // 未运行任何服务时也必须能武装（GUI 自身挂入即可）
+    }
+}
+
+#[cfg(all(test, windows))]
+mod build_tests {
+    use super::*;
+    use crate::store::ServiceCfg;
+    use std::collections::BTreeMap;
+
+    fn build_cfg(command: &str, timeout: Option<u64>) -> ServiceCfg {
+        ServiceCfg {
+            id: "s".into(),
+            name: "S".into(),
+            command: "noop".into(),
+            workdir: String::new(),
+            env: BTreeMap::new(),
+            port: None,
+            depends_on: vec![],
+            order: 0,
+            wait_secs: None,
+            build_command: command.into(),
+            build_timeout_secs: timeout,
+            classpath: vec![],
+        }
+    }
+
+    fn tmp_log(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sp-build-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("svc.log")
+    }
+
+    #[test]
+    fn run_build_success_returns_elapsed() {
+        let log = tmp_log("ok");
+        // 退出码 0 的最小构建命令
+        let secs = run_build(&build_cfg("cmd /c exit 0", None), None, &log).unwrap();
+        assert!(secs < 60);
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("启动前构建开始"), "日志应有构建头: {text}");
+        assert!(text.contains("构建完成"), "日志应有完成标记: {text}");
+        fs::remove_dir_all(log.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn run_build_failure_reports_exit_code() {
+        let log = tmp_log("fail");
+        let e = run_build(&build_cfg("cmd /c exit 3", None), None, &log).unwrap_err();
+        assert!(e.contains("退出码 3"), "错误应带退出码: {e}");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("构建失败"), "日志应有失败标记: {text}");
+        fs::remove_dir_all(log.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn run_build_timeout_kills_and_errors() {
+        let log = tmp_log("to");
+        // 用无输出的慢命令（中文 Windows 的 ping 输出是 GBK，会污染 UTF-8 日志断言）；
+        // Start-Sleep 30 秒，2 秒上限必触发超时杀
+        let e = run_build(&build_cfg("powershell -Command Start-Sleep -s 30", Some(2)), None, &log).unwrap_err();
+        assert!(e.contains("超时"), "错误应指明超时: {e}");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("构建超时"), "日志应有超时标记: {text}");
+        fs::remove_dir_all(log.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn run_build_missing_program_errors_cleanly() {
+        let log = tmp_log("nf");
+        let e = run_build(&build_cfg("definitely-not-a-program-xyz", None), None, &log).unwrap_err();
+        assert!(e.contains("程序不存在"), "错误应含 PATH 提示: {e}");
+        fs::remove_dir_all(log.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn scan_classpath_finds_jars_and_classes() {
+        let dir = std::env::temp_dir().join(format!("sp-cpscan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("target/lib/deep")).unwrap();
+        fs::create_dir_all(dir.join("target/classes")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join(".hidden/lib")).unwrap();
+        fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
+        fs::write(dir.join("target/lib/app.jar"), "12345").unwrap();
+        fs::write(dir.join("target/lib/deep/x.jar"), "").unwrap();
+        fs::write(dir.join("target/classes/.keep"), "").unwrap();
+        fs::write(dir.join("root.jar"), "").unwrap();
+        fs::write(dir.join("node_modules/pkg/skip.jar"), "").unwrap();
+        fs::write(dir.join(".hidden/lib/secret.jar"), "").unwrap();
+        fs::write(dir.join("a/b/c/d/toodeep.jar"), "").unwrap();
+        fs::write(dir.join("README.txt"), "").unwrap();
+        let got = scan_classpath(&dir);
+        let paths = |v: &Vec<CpEntry>| v.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+        let got = paths(&got);
+        assert!(got.iter().any(|p| p.ends_with("root.jar")), "got={got:?}");
+        assert!(got.iter().any(|p| p.ends_with("app.jar")), "got={got:?}");
+        assert!(got.iter().any(|p| p.ends_with("x.jar")), "深度3可达: got={got:?}");
+        assert!(got.iter().any(|p| p.ends_with("/classes")), "classes 目录入列: got={got:?}");
+        assert!(!got.iter().any(|p| p.contains("node_modules")), "got={got:?}");
+        assert!(!got.iter().any(|p| p.contains("/.hidden") || p.contains(".secret")), "点开头目录必须整树跳过: got={got:?}");
+        assert!(!got.iter().any(|p| p.ends_with("toodeep.jar")), "深度4超出: got={got:?}");
+        assert!(!got.iter().any(|p| p.ends_with(".txt")), "got={got:?}");
+        // 全表字典序，且同目录条目必须连续（前端选择面板按此顺序分组渲染）
+        assert!(got.windows(2).all(|w| w[0] <= w[1]), "必须字典序: got={got:?}");
+        let dirname = |p: &str| p[..p.rfind('/').unwrap()].to_string();
+        let mut prev: Option<String> = None;
+        let mut seen: Vec<String> = Vec::new();
+        for p in &got {
+            let d = dirname(p);
+            if prev.as_deref() != Some(d.as_str()) {
+                assert!(!seen.contains(&d), "目录 {} 分组被打断: got={got:?}", d);
+                seen.push(d.clone());
+            }
+            prev = Some(d);
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cp_entry_carries_metadata() {
+        let dir = std::env::temp_dir().join(format!("sp-cpmeta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("a.jar");
+        fs::write(&jar, b"hello world").unwrap();
+        let e = cp_entry(&jar);
+        assert_eq!(e.size, Some(11), "文件大小必须带出");
+        assert!(e.mtime.is_some(), "修改时间必须带出");
+        let classes = dir.join("classes");
+        fs::create_dir_all(&classes).unwrap();
+        let d = cp_entry(&classes);
+        assert_eq!(d.size, None, "目录大小应为 None（仅文件有大小）");
+        assert!(d.mtime.is_some());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolve_program_appends_extensions_per_path_dir() {        use std::ffi::OsStr;
+        let dir = std::env::temp_dir().join(format!("sp-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mvn.cmd"), "").unwrap();
+        fs::write(dir.join("java.exe"), "").unwrap();
+        // 同目录既有 x.cmd 又有 x.exe 时优先 .exe（原生程序优先于批处理包装）
+        fs::write(dir.join("both.exe"), "").unwrap();
+        fs::write(dir.join("both.cmd"), "").unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let path_var = OsStr::new(dir_str.as_str());
+        assert!(resolve_program_in("mvn", path_var).ends_with("mvn.cmd"));
+        assert!(resolve_program_in("java", path_var).ends_with("java.exe"));
+        assert!(resolve_program_in("both", path_var).ends_with("both.exe"));
+        assert_eq!(resolve_program_in("nope", path_var), "nope");
+        // 带扩展名/带路径分隔符的输入不做二次解析（调用方显式指定优先）
+        assert_eq!(resolve_program_in("node.exe", path_var), "node.exe");
+        assert_eq!(resolve_program_in("D:/x/mvn.cmd", path_var), "D:/x/mvn.cmd");
+        fs::remove_dir_all(&dir).ok();
     }
 }
