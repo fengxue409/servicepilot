@@ -93,6 +93,14 @@ pub fn run(mut ctx: Ctx) {
                     commands::svc_add(&mut ctx, &args[2..]);
                     false
                 }
+                Some("edit") => {
+                    commands::svc_edit(&mut ctx, &args[2..]);
+                    false
+                }
+                Some("build") => {
+                    commands::svc_build(&mut ctx, &args[2..]);
+                    false
+                }
                 Some("rm") => {
                     commands::svc_rm(&mut ctx, &args[2..]);
                     false
@@ -106,10 +114,14 @@ pub fn run(mut ctx: Ctx) {
                     false
                 }
                 _ => {
-                    println!("用法: svc add|rm|show|mv ...（help 查看全部）");
+                    println!("用法: svc add|edit|build|rm|show|mv ...（help 查看全部）");
                     false
                 }
             },
+            "ports" => {
+                commands::ports_cmd(&mut ctx, &args[1..]);
+                false
+            }
             "start" => {
                 commands::cmd_start(&mut ctx, &args[1..]);
                 false

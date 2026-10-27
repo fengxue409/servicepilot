@@ -46,15 +46,18 @@ fn main() {
         },
         "svc" => match args.get(1).map(|s| s.as_str()) {
             Some("add") => commands::svc_add(&mut ctx, &args[2..]),
+            Some("edit") => commands::svc_edit(&mut ctx, &args[2..]),
+            Some("build") => commands::svc_build(&mut ctx, &args[2..]),
             Some("clone") => commands::svc_clone(&mut ctx, &args[2..]),
             Some("rm") => commands::svc_rm(&mut ctx, &args[2..]),
             Some("show") => commands::svc_show(&mut ctx, &args[2..]),
             Some("mv") => commands::svc_move(&mut ctx, &args[2..]),
             _ => {
-                eprintln!("用法: svc add|clone|rm|show ...");
+                eprintln!("用法: svc add|edit|build|clone|rm|show|mv ...");
                 std::process::exit(2);
             }
         },
+        "ports" => commands::ports_cmd(&mut ctx, &args[1..]),
         "start" => commands::cmd_start(&mut ctx, &args[1..]),
         "stop" => commands::cmd_stop(&mut ctx, &args[1..]),
         "restart" => commands::cmd_restart(&mut ctx, &args[1..]),

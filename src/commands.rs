@@ -25,12 +25,26 @@ ServicePilot 命令一览
 服务管理
   svc add <项目> <id> <名称> --cmd <启动命令> [--dir <工作目录>] [--env K=V]...
         [--port <端口>] [--order <n>] [--deps <id,id>...] [--wait <秒>]
+        [--build <构建命令>] [--build-timeout <秒>] [--classpath <a;b;c>]
         添加服务；port=就绪检测端口，deps=依赖的服务（一键启动先启），
-        order=同层启动顺序（小者先），wait=端口就绪等待秒数（默认 30）
+        order=同层启动顺序（小者先），wait=端口就绪等待秒数（默认 30），
+        build=启动前构建（失败不启动），classpath=注入 CLASSPATH 的条目（; 分隔）
+  svc edit <项目> <id> [--name <新名称>] [--cmd ...] [--dir ...] [--env K=V]...
+        [--env-del K]... [--port <n>] [--order <n>] [--deps ...] [--wait <秒>]
+        [--build ...] [--build-timeout <秒>] [--classpath ...]
+        编辑服务配置；省略的字段保留原值；--port 0 / --deps \"\" / --build \"\"
+        等传空值即清除该项；运行中的服务编辑后重启才生效
+  svc build <项目>/<服务> | <项目>  只执行启动前构建（不启动服务），
+        输出进服务日志；用于编译验证或提前产出部署物
   svc clone <项目> <id> [新id]       克隆服务（命令/目录/环境/端口/依赖全保留）
   svc rm <项目> <id>                 删除服务
   svc show <项目> <id>               查看服务配置
   svc mv <项目> <id> up|down         上移/下移服务（侧栏顺序=启动顺序同步）
+端口检测
+  ports list [项目]                  TCP 监听端口总览；带项目只列其配置端口
+                                     （占用行含 PID/进程名，空闲行单独标注）
+  ports kill-port <端口> [--yes]     清理占用指定端口的进程（--yes 跳过确认）
+  ports kill-pid <PID> [--yes]       按 PID 强制结束进程（--yes 跳过确认）
 运行控制
   start  <项目>/<服务> | <项目> | --all   启动；<项目> = 一键启动（按依赖顺序
         启动 + 端口就绪等待，任一失败自动回滚本次已启动的服务）
@@ -245,11 +259,163 @@ pub fn proj_show(ctx: &mut Ctx, args: &[String]) {
 
 // ---------------- 服务 ----------------
 
+/// svc add / svc edit 共用的可选参数集合：
+/// Option 外层 = 用户是否提供（edit 省略即保留原值）；
+/// Option 内层 = 清除语义（--port 0 / --wait 0 / --build-timeout 0 / --deps "" 等）。
+#[derive(Default, Debug)]
+pub struct SvcEdits {
+    pub name: Option<String>,
+    pub command: Option<String>,
+    pub workdir: Option<String>,
+    pub env_upsert: std::collections::BTreeMap<String, String>,
+    pub env_del: Vec<String>,
+    pub port: Option<Option<u16>>,
+    pub depends_on: Option<Vec<String>>,
+    pub order: Option<i32>,
+    pub wait_secs: Option<Option<u64>>,
+    pub build_command: Option<String>,
+    pub build_timeout_secs: Option<Option<u64>>,
+    pub classpath: Option<Vec<String>>,
+}
+
+/// add / edit 共用的服务参数解析：add 要求 --cmd 必填且取值不得为空，
+/// edit 允许一切缺省（保留原值）、空值表示清除。校验错误统一返回 Err 文本。
+pub fn parse_svc_args(args: &[String], is_add: bool) -> Result<SvcEdits, String> {
+    let mut o = SvcEdits::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let val = |i: &mut usize| -> Result<String, String> {
+            let v = args.get(*i + 1).cloned().ok_or_else(|| format!("{flag} 缺少参数"))?;
+            *i += 2;
+            Ok(v)
+        };
+        match flag {
+            "--cmd" | "-c" => {
+                let v = val(&mut i)?;
+                if is_add && v.trim().is_empty() {
+                    return Err("--cmd 启动命令不能为空".into());
+                }
+                o.command = Some(v);
+            }
+            "--name" => {
+                let v = val(&mut i)?;
+                if v.trim().is_empty() {
+                    return Err("--name 不能为空".into());
+                }
+                o.name = Some(v);
+            }
+            "--dir" | "-d" => {
+                o.workdir = Some(val(&mut i)?);
+            }
+            "--env" | "-e" => {
+                let kv = val(&mut i)?;
+                match kv.split_once('=') {
+                    Some((k, _)) if k.trim().is_empty() => {
+                        return Err(format!("--env 参数格式应为 K=V，收到 \"{kv}\""));
+                    }
+                    Some((k, v)) => {
+                        o.env_upsert.insert(k.trim().to_string(), v.to_string());
+                    }
+                    None => return Err(format!("--env 参数格式应为 K=V，收到 \"{kv}\"")),
+                }
+            }
+            "--env-del" => {
+                let k = val(&mut i)?;
+                if k.trim().is_empty() {
+                    return Err("--env-del 缺少要删除的环境变量名".into());
+                }
+                o.env_del.push(k.trim().to_string());
+            }
+            "--port" => {
+                let v = val(&mut i)?;
+                let p = v.parse::<u16>().map_err(|_| format!("--port 应为 0~65535 的端口号，收到 \"{v}\"（0 表示清除）"))?;
+                if is_add && p == 0 {
+                    return Err("--port 应为 1~65535 的端口号".into());
+                }
+                o.port = Some(if p == 0 { None } else { Some(p) });
+            }
+            "--order" => {
+                let v = val(&mut i)?;
+                o.order = Some(v.parse::<i32>().map_err(|_| format!("--order 应为整数，收到 \"{v}\""))?);
+            }
+            "--deps" => {
+                let v = val(&mut i)?;
+                let ids: Vec<String> = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                if ids.is_empty() && is_add {
+                    return Err("--deps 应为逗号分隔的服务 id，如 --deps db,cache".into());
+                }
+                for d in &ids {
+                    if !util::valid_id(d) {
+                        return Err(format!("--deps 中的服务 id \"{d}\" 含非法字符"));
+                    }
+                }
+                o.depends_on = Some(ids);
+            }
+            "--wait" => {
+                let v = val(&mut i)?;
+                let n = v.parse::<u64>().map_err(|_| format!("--wait 应为 0~600 的秒数，收到 \"{v}\"（0 表示清除）"))?;
+                if n > 600 {
+                    return Err(format!("--wait 应为 0~600 的秒数，收到 \"{v}\""));
+                }
+                if is_add && n == 0 {
+                    return Err("--wait 应为 1~600 的秒数".into());
+                }
+                o.wait_secs = Some(if n == 0 { None } else { Some(n) });
+            }
+            "--build" => {
+                let v = val(&mut i)?;
+                if is_add && v.trim().is_empty() {
+                    return Err("--build 构建命令不能为空（清除构建请用 svc edit，传空串）".into());
+                }
+                o.build_command = Some(v);
+            }
+            "--build-timeout" => {
+                let v = val(&mut i)?;
+                let n = v.parse::<u64>().map_err(|_| format!("--build-timeout 应为 0~3600 的秒数，收到 \"{v}\"（0 表示清除）"))?;
+                if n > 3600 {
+                    return Err(format!("--build-timeout 应为 0~3600 的秒数，收到 \"{v}\""));
+                }
+                if is_add && n == 0 {
+                    return Err("--build-timeout 应为 1~3600 的秒数".into());
+                }
+                o.build_timeout_secs = Some(if n == 0 { None } else { Some(n) });
+            }
+            "--classpath" => {
+                let v = val(&mut i)?;
+                // Windows CLASSPATH 分隔符 ; 拆分为条目；edit 时多次提供即合并覆盖
+                let entries: Vec<String> = v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                o.classpath = Some(match o.classpath.take() {
+                    Some(prev) if !entries.is_empty() => {
+                        let mut all = prev;
+                        all.extend(entries);
+                        all
+                    }
+                    Some(prev) => prev,
+                    None => entries,
+                });
+            }
+            other => {
+                let supported = "--cmd/--dir/--env/--port/--order/--deps/--wait/--build/--build-timeout/--classpath/--name/--env-del";
+                return Err(format!("未知参数 \"{other}\"（服务配置项请用 {supported}）"));
+            }
+        }
+    }
+    if is_add && o.command.is_none() {
+        return Err("必须用 --cmd 提供启动命令".into());
+    }
+    if is_add && o.wait_secs.is_some() && o.port.is_none() {
+        return Err("--wait 仅在配置了 --port 时生效".into());
+    }
+    Ok(o)
+}
+
 /// svc add <proj> <id> <name> --cmd <command> [--dir <dir>] [--env K=V]...
 ///        [--port <n>] [--order <n>] [--deps <id,id,...>] [--wait <secs>]
+///        [--build <cmd>] [--build-timeout <secs>] [--classpath <a;b;c>]
 pub fn svc_add(ctx: &mut Ctx, args: &[String]) {
     if args.len() < 3 {
-        err_prefix("用法: svc add <项目> <id> <名称> --cmd <启动命令> [--dir <目录>] [--env K=V]... [--port <端口>] [--order <n>] [--deps <id,id>] [--wait <秒>]");
+        err_prefix("用法: svc add <项目> <id> <名称> --cmd <启动命令> [--dir <目录>] [--env K=V]... [--port <端口>] [--order <n>] [--deps <id,id>] [--wait <秒>] [--build <命令>] [--build-timeout <秒>] [--classpath <a;b;c>]");
         return;
     }
     let (proj_spec, id, name) = (args[0].clone(), args[1].clone(), args[2].clone());
@@ -268,143 +434,24 @@ pub fn svc_add(ctx: &mut Ctx, args: &[String]) {
         err_prefix(&format!("项目 {} 下服务 \"{}\" 已存在", proj, id));
         return;
     }
-    let mut command = String::new();
-    let mut workdir = String::new();
-    let mut env = std::collections::BTreeMap::new();
-    let mut port: Option<u16> = None;
-    let mut depends_on: Vec<String> = Vec::new();
-    let mut order: i32 = 0;
-    let mut wait_secs: Option<u64> = None;
-    let mut i = 3;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--cmd" | "-c" => {
-                if let Some(v) = args.get(i + 1) {
-                    command = v.clone();
-                    i += 2;
-                } else {
-                    err_prefix("--cmd 缺少参数");
-                    return;
-                }
-            }
-            "--dir" | "-d" => {
-                if let Some(v) = args.get(i + 1) {
-                    workdir = v.clone();
-                    i += 2;
-                } else {
-                    err_prefix("--dir 缺少参数");
-                    return;
-                }
-            }
-            "--env" | "-e" => {
-                let Some(kv) = args.get(i + 1) else {
-                    err_prefix("--env 缺少参数");
-                    return;
-                };
-                match kv.split_once('=') {
-                    Some((k, v)) if !k.trim().is_empty() => {
-                        env.insert(k.trim().to_string(), v.to_string());
-                        i += 2;
-                    }
-                    _ => {
-                        err_prefix(&format!("--env 参数格式应为 K=V，收到 \"{}\"", kv));
-                        return;
-                    }
-                }
-            }
-            "--port" => {
-                let Some(v) = args.get(i + 1).map(|s| s.as_str()) else {
-                    err_prefix("--port 缺少参数");
-                    return;
-                };
-                match v.parse::<u16>() {
-                    Ok(p @ 1..=65535) => {
-                        port = Some(p);
-                        i += 2;
-                    }
-                    _ => {
-                        err_prefix(&format!("--port 应为 1~65535 的端口号，收到 \"{}\"", v));
-                        return;
-                    }
-                }
-            }
-            "--order" => {
-                let Some(v) = args.get(i + 1).map(|s| s.as_str()) else {
-                    err_prefix("--order 缺少参数");
-                    return;
-                };
-                match v.parse::<i32>() {
-                    Ok(n) => {
-                        order = n;
-                        i += 2;
-                    }
-                    _ => {
-                        err_prefix(&format!("--order 应为整数，收到 \"{}\"", v));
-                        return;
-                    }
-                }
-            }
-            "--deps" => {
-                let Some(v) = args.get(i + 1).map(|s| s.as_str()) else {
-                    err_prefix("--deps 缺少参数");
-                    return;
-                };
-                let ids: Vec<String> = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                if ids.is_empty() {
-                    err_prefix("--deps 应为逗号分隔的服务 id，如 --deps db,cache");
-                    return;
-                }
-                for d in &ids {
-                    if !util::valid_id(d) {
-                        err_prefix(&format!("--deps 中的服务 id \"{}\" 含非法字符", d));
-                        return;
-                    }
-                    if d == &id {
-                        err_prefix("服务不能依赖自己");
-                        return;
-                    }
-                }
-                depends_on = ids;
-                i += 2;
-            }
-            "--wait" => {
-                let Some(v) = args.get(i + 1).map(|s| s.as_str()) else {
-                    err_prefix("--wait 缺少参数");
-                    return;
-                };
-                match v.parse::<u64>() {
-                    Ok(n @ 1..=600) => {
-                        wait_secs = Some(n);
-                        i += 2;
-                    }
-                    _ => {
-                        err_prefix(&format!("--wait 应为 1~600 的秒数，收到 \"{}\"", v));
-                        return;
-                    }
-                }
-            }
-            other => {
-                err_prefix(&format!(
-                    "未知参数 \"{}\"（服务配置项请用 --cmd/--dir/--env/--port/--order/--deps/--wait）",
-                    other
-                ));
-                return;
-            }
+    let o = match parse_svc_args(&args[3..], true) {
+        Ok(o) => o,
+        Err(e) => {
+            err_prefix(&e);
+            return;
         }
-    }
-    if command.trim().is_empty() {
-        err_prefix("必须用 --cmd 提供启动命令");
+    };
+    if o.depends_on.as_ref().is_some_and(|d| d.iter().any(|x| x == &id)) {
+        err_prefix("服务不能依赖自己");
         return;
     }
-    if port.is_none() && wait_secs.is_some() {
-        err_prefix("--wait 仅在配置了 --port 时生效");
-        return;
-    }
+    let command = o.command.unwrap_or_default();
+    let workdir = o.workdir.unwrap_or_default();
     if !workdir.is_empty() && !std::path::Path::new(&workdir).is_dir() {
         err_prefix(&format!("工作目录不存在: {}", workdir));
         return;
     }
-    let has_dep_cfg = port.is_some() || !depends_on.is_empty();
+    let has_dep_cfg = o.port.flatten().is_some() || o.depends_on.as_ref().is_some_and(|d| !d.is_empty());
     ctx.store
         .find_project_mut(&proj)
         .unwrap()
@@ -414,22 +461,371 @@ pub fn svc_add(ctx: &mut Ctx, args: &[String]) {
             name,
             command,
             workdir,
-            env,
-            port,
-            depends_on,
-            order,
-            wait_secs,
-            build_command: String::new(),
-            build_timeout_secs: None,
-            classpath: vec![],
+            env: o.env_upsert,
+            port: o.port.flatten(),
+            depends_on: o.depends_on.unwrap_or_default(),
+            order: o.order.unwrap_or(0),
+            wait_secs: o.wait_secs.flatten(),
+            build_command: o.build_command.unwrap_or_default(),
+            build_timeout_secs: o.build_timeout_secs.flatten(),
+            classpath: o.classpath.unwrap_or_default(),
         });
     save(ctx);
-    let hint = if has_dep_cfg {
-        format!("（含依赖/端口配置，可一键启动: start {}）", proj)
+    let mut hints: Vec<String> = Vec::new();
+    if has_dep_cfg {
+        hints.push(format!("含依赖/端口配置，可一键启动: start {}", proj));
     } else {
-        format!("（用 start {}/{} 启动）", proj, id)
+        hints.push(format!("用 start {}/{} 启动", proj, id));
+    }
+    if ctx
+        .store
+        .find_project(&proj)
+        .unwrap()
+        .services
+        .iter()
+        .any(|s| s.id == id && !s.build_command.is_empty())
+    {
+        hints.push("启动前会执行构建".into());
+    }
+    ok_prefix(&format!("服务 {}/{} 已添加（{}）", proj, id, hints.join("；")));
+}
+
+/// svc edit <项目> <id> [flags...]：编辑服务配置。
+/// 省略的字段保留原值；--port 0 / --wait 0 / --build-timeout 0 / --deps "" /
+/// --build "" / --classpath "" / --dir "" 表示清除对应配置项。
+/// 运行中的服务允许编辑（提示重启后生效）。
+pub fn svc_edit(ctx: &mut Ctx, args: &[String]) {
+    if args.len() < 2 {
+        err_prefix("用法: svc edit <项目> <id> [--name <新名称>] [--cmd ...] [--dir ...] [--env K=V]... [--env-del K]... [--port <n>] [--order <n>] [--deps ...] [--wait <秒>] [--build ...] [--build-timeout <秒>] [--classpath ...]（help 查看清除语义）");
+        return;
+    }
+    let proj = match ctx.store.resolve_project(&args[0]) {
+        Ok(p) => p.id.clone(),
+        Err(e) => {
+            err_prefix(&e);
+            return;
+        }
     };
-    ok_prefix(&format!("服务 {}/{} 已添加{}", proj, id, hint));
+    let id = args[1].clone();
+    if ctx.store.find_project(&proj).unwrap().services.iter().all(|s| s.id != id) {
+        err_prefix(&format!("项目 {} 下未找到服务 \"{}\"", proj, id));
+        return;
+    }
+    let o = match parse_svc_args(&args[2..], false) {
+        Ok(o) => o,
+        Err(e) => {
+            err_prefix(&e);
+            return;
+        }
+    };
+    if o.depends_on.as_ref().is_some_and(|d| d.iter().any(|x| x == &id)) {
+        err_prefix("服务不能依赖自己");
+        return;
+    }
+    // 组合校验：wait 生效前提是有端口（清除端口而保留 wait 同样非法）
+    let (cur_port, cur_wait) = {
+        let s = ctx.store.find_project(&proj).unwrap().services.iter().find(|s| s.id == id).unwrap();
+        (s.port, s.wait_secs)
+    };
+    let new_port = o.port.unwrap_or(cur_port);
+    let new_wait = o.wait_secs.unwrap_or(cur_wait);
+    if new_port.is_none() && new_wait.is_some() {
+        err_prefix("--wait 仅在配置了 --port 时生效（--port 0 需同时 --wait 0）");
+        return;
+    }
+    // 工作目录存在性：非空新值必须存在；--dir "" 表示清除（回退继承当前目录）
+    if let Some(wd) = o.workdir.as_deref() {
+        if !wd.is_empty() && !std::path::Path::new(wd).is_dir() {
+            err_prefix(&format!("工作目录不存在: {}", wd));
+            return;
+        }
+    }
+    let mut changed: Vec<String> = Vec::new();
+    {
+        let p = ctx.store.find_project_mut(&proj).unwrap();
+        let Some(s) = p.services.iter_mut().find(|s| s.id == id) else { unreachable!() };
+        if let Some(v) = o.name {
+            changed.push(format!("名称→{}", v));
+            s.name = v;
+        }
+        if let Some(v) = o.command {
+            changed.push(format!("命令→{}", v));
+            s.command = v;
+        }
+        if let Some(v) = o.workdir {
+            changed.push(if v.is_empty() { "目录→（清除）".into() } else { format!("目录→{}", v) });
+            s.workdir = v;
+        }
+        for (k, v) in o.env_upsert {
+            changed.push(format!("环境 {}→{}", k, if v.is_empty() { "（空）" } else { &v }));
+            s.env.insert(k, v);
+        }
+        for k in o.env_del {
+            if s.env.remove(&k).is_some() {
+                changed.push(format!("环境 {}→（删除）", k));
+            }
+        }
+        if let Some(v) = o.port {
+            changed.push(match v {
+                Some(p) => format!("端口→{}", p),
+                None => "端口→（清除）".into(),
+            });
+            s.port = v;
+        }
+        if let Some(v) = o.depends_on {
+            changed.push(if v.is_empty() { "依赖→（清除）".into() } else { format!("依赖→{}", v.join(",")) });
+            s.depends_on = v;
+        }
+        if let Some(v) = o.order {
+            changed.push(format!("顺序→{}", v));
+            s.order = v;
+        }
+        if let Some(v) = o.wait_secs {
+            changed.push(match v {
+                Some(w) => format!("等待→{}s", w),
+                None => "等待→（清除）".into(),
+            });
+            s.wait_secs = v;
+        }
+        if let Some(v) = o.build_command {
+            changed.push(if v.is_empty() { "构建→（清除）".into() } else { format!("构建→{}", v) });
+            s.build_command = v;
+        }
+        if let Some(v) = o.build_timeout_secs {
+            changed.push(match v {
+                Some(t) => format!("构建超时→{}s", t),
+                None => "构建超时→（清除）".into(),
+            });
+            s.build_timeout_secs = v;
+        }
+        if let Some(v) = o.classpath {
+            changed.push(if v.is_empty() { "CLASSPATH→（清除）".into() } else { format!("CLASSPATH→{} 条", v.len()) });
+            s.classpath = v;
+        }
+    }
+    if changed.is_empty() {
+        err_prefix("没有提供任何要修改的字段（--cmd/--dir/--env/--port/--order/--deps/--wait/--build/--build-timeout/--classpath/--name）");
+        return;
+    }
+    save(ctx);
+    let running = {
+        ctx.manager.poll();
+        matches!(ctx.manager.state_of(&ServiceKey::new(&proj, &id)), Some((RunState::Running, _, _)))
+    };
+    let running_hint = if running { "；服务运行中，重启后生效" } else { "" };
+    ok_prefix(&format!("服务 {}/{} 已更新: {}{}", proj, id, changed.join("，"), running_hint));
+}
+
+/// svc build <项目>/<服务> | <项目>：只执行启动前构建（不启动服务）。
+/// 输出与启动路径完全一致地追加进服务日志；用于编译验证或提前产出部署物。
+pub fn svc_build(ctx: &mut Ctx, args: &[String]) {
+    let Some(spec) = args.first() else {
+        err_prefix("用法: svc build <项目>/<服务> | <项目>");
+        return;
+    };
+    let keys = match resolve_keys(ctx, spec) {
+        Ok(k) => k,
+        Err(e) => {
+            err_prefix(&e);
+            return;
+        }
+    };
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    for key in &keys {
+        let Some(cfg) = ctx
+            .store
+            .find_project(&key.proj)
+            .and_then(|p| p.services.iter().find(|s| s.id == key.svc))
+            .cloned()
+        else {
+            continue;
+        };
+        if cfg.build_command.trim().is_empty() {
+            err_prefix(&format!("{}: 未配置构建命令（svc edit --build 设置）", key.display()));
+            skipped += 1;
+            continue;
+        }
+        // 工作目录解析与 start_cfg 一致：服务目录优先，不存在先拦截
+        let wd = if !cfg.workdir.trim().is_empty() {
+            let wd = PathBuf::from(cfg.workdir.trim());
+            if !wd.is_dir() {
+                err_prefix(&format!("{}: 工作目录不存在: {}", key.display(), wd.display()));
+                failed += 1;
+                continue;
+            }
+            Some(wd)
+        } else {
+            None
+        };
+        let log_file = Manager::log_path(&ctx.data_dir, &key);
+        if let Some(parent) = log_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        println!("{}构建 {}:{} {}", CYAN, key.display(), RESET, cfg.build_command);
+        match servicepilot::manager::run_build(&cfg, wd.as_deref(), &log_file) {
+            Ok(secs) => ok_prefix(&format!("{} 构建完成（耗时 {} 秒），日志: {}", key.display(), secs, log_file.display())),
+            Err(e) => {
+                err_prefix(&format!("{}: {}", key.display(), e));
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        err_prefix(&format!("构建完成: {} 成功 / {} 失败{}", keys.len() - failed - skipped, failed, if skipped > 0 { format!(" / {} 未配置构建", skipped) } else { String::new() }));
+    } else if skipped > 0 {
+        err_prefix(&format!("构建完成: {} 成功 / {} 未配置构建", keys.len() - skipped, skipped));
+    }
+}
+
+// ---------------- 端口检测与清理 ----------------
+
+/// ports list [项目]：TCP 监听端口总览；带项目只列该项目配置的端口
+/// （占用行含 PID/进程名并标注所属服务，配置但空闲的端口单独一行）。
+pub fn ports_list(ctx: &mut Ctx, args: &[String]) {
+    let listening = match servicepilot::ports::list_listening() {
+        Ok(l) => l,
+        Err(e) => {
+            err_prefix(&e);
+            return;
+        }
+    };
+    let Some(proj_spec) = args.first() else {
+        println!("{}{:<8}{:<9}{}{}", BOLD, "PORT", "PID", "NAME", RESET);
+        for o in &listening {
+            println!("  {:<8}{:<9}{}", o.port, o.pid, o.name);
+        }
+        ok_prefix(&format!("共 {} 个 TCP 监听端口", listening.len()));
+        return;
+    };
+    let proj = match ctx.store.resolve_project(proj_spec) {
+        Ok(p) => p.id.clone(),
+        Err(e) => {
+            err_prefix(&e);
+            return;
+        }
+    };
+    // 配置端口 → 服务 id 列表（多服务共用一个端口时逐一标注）
+    let mut configured: Vec<(u16, Vec<String>)> = Vec::new();
+    for s in &ctx.store.find_project(&proj).unwrap().services {
+        if let Some(p) = s.port {
+            match configured.iter_mut().find(|(pp, _)| *pp == p) {
+                Some((_, ids)) => ids.push(s.id.clone()),
+                None => configured.push((p, vec![s.id.clone()])),
+            }
+        }
+    }
+    if configured.is_empty() {
+        err_prefix(&format!("项目 {} 没有配置任何端口（svc add --port / svc edit --port）", proj));
+        return;
+    }
+    configured.sort_by_key(|(p, _)| *p);
+    for (port, sids) in &configured {
+        let owners: Vec<_> = listening.iter().filter(|o| o.port == *port).collect();
+        if owners.is_empty() {
+            println!("  {}{:<8}{} 空闲（配置: {}）", GRAY, port, RESET, sids.join("/"));
+        } else {
+            for o in &owners {
+                println!("  {}{:<8}{} PID {:<7} {}（{}）", GREEN, port, RESET, o.pid, o.name, sids.join("/"));
+            }
+        }
+    }
+    let busy = configured.iter().filter(|(p, _)| listening.iter().any(|o| o.port == *p)).count();
+    ok_prefix(&format!("项目 {} 配置 {} 个端口: {} 占用 / {} 空闲", proj, configured.len(), busy, configured.len() - busy));
+}
+
+/// 清理前的用户确认：--yes 直接放行；交互终端读 y/N；非交互终端拒绝（安全默认）
+fn confirm_kill(targets: &[(u32, String)], yes: bool) -> bool {
+    use std::io::{IsTerminal, Write};
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        err_prefix("非交互终端下清理操作需要 --yes 显式确认");
+        return false;
+    }
+    println!("将强制结束以下进程（进程内未保存的数据将丢失）:");
+    for (pid, name) in targets {
+        println!("  PID {:<8} {}", pid, name);
+    }
+    print!("确认清理？[y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn print_kill_outcomes(outcomes: &[servicepilot::ports::KillOutcome]) {
+    for o in outcomes {
+        if o.ok {
+            ok_prefix(&format!("PID {} ({}) 已结束", o.pid, o.name));
+        } else {
+            err_prefix(&format!("PID {} ({}): {}", o.pid, o.name, o.msg));
+        }
+    }
+}
+
+/// ports kill-port <端口> [--yes]：清理占用指定端口的进程
+///（先查 targets → 确认 → 杀；kill_port 是确认后杀的一体函数，这里需要把确认插在中间）
+pub fn ports_kill_port(args: &[String]) {
+    let Some(p) = args.first().and_then(|s| s.parse::<u16>().ok()) else {
+        err_prefix("用法: ports kill-port <端口> [--yes]");
+        return;
+    };
+    let listening = match servicepilot::ports::list_listening() {
+        Ok(l) => l,
+        Err(e) => {
+            err_prefix(&e);
+            return;
+        }
+    };
+    let targets: Vec<(u32, String)> = listening
+        .iter()
+        .filter(|o| o.port == p)
+        .map(|o| (o.pid, o.name.clone()))
+        .collect();
+    if targets.is_empty() {
+        ok_prefix(&format!("端口 {} 当前空闲", p));
+        return;
+    }
+    if !confirm_kill(&targets, args.iter().any(|a| a == "--yes" || a == "-y")) {
+        err_prefix("已取消");
+        return;
+    }
+    let results = servicepilot::ports::kill_pids(&targets);
+    print_kill_outcomes(&results);
+}
+
+/// ports kill-pid <PID> [--yes]：按 PID 强制结束进程（系统保留 PID 由后端拒绝）
+pub fn ports_kill_pid(args: &[String]) {
+    let Some(pid) = args.first().and_then(|s| s.parse::<u32>().ok()) else {
+        err_prefix("用法: ports kill-pid <PID> [--yes]");
+        return;
+    };
+    let name = servicepilot::ports::list_listening()
+        .ok()
+        .and_then(|l| l.iter().find(|o| o.pid == pid).map(|o| o.name.clone()))
+        .unwrap_or_else(|| "<未知进程>".into());
+    if !confirm_kill(&[(pid, name.clone())], args.iter().any(|a| a == "--yes" || a == "-y")) {
+        err_prefix("已取消");
+        return;
+    }
+    let results = servicepilot::ports::kill_pids(&[(pid, name)]);
+    print_kill_outcomes(&results);
+}
+
+/// ports 子命令入口
+pub fn ports_cmd(ctx: &mut Ctx, args: &[String]) {
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => ports_list(ctx, if args.first().map(|s| s.as_str()) == Some("list") { &args[1..] } else { args }),
+        Some("kill-port") => ports_kill_port(&args[1..]),
+        Some("kill-pid") => ports_kill_pid(&args[1..]),
+        Some(other) => {
+            err_prefix(&format!("未知子命令 \"{other}\"；用法: ports list [项目] | kill-port <端口> [--yes] | kill-pid <PID> [--yes]"));
+        }
+    }
 }
 
 /// svc clone <项目> <id> [新id]：克隆服务。
@@ -540,6 +936,12 @@ pub fn svc_show(ctx: &mut Ctx, args: &[String]) {
     }
     if !s.depends_on.is_empty() {
         println!("  依赖: {}（一键启动时先启）", s.depends_on.join(", "));
+    }
+    if !s.build_command.is_empty() {
+        println!("  构建: {}（启动前执行，超时 {}s）", s.build_command, s.build_timeout_secs.unwrap_or(600));
+    }
+    if !s.classpath.is_empty() {
+        println!("  CLASSPATH: {}", s.classpath.join(";"));
     }
     if s.order != 0 {
         println!("  顺序: {}", s.order);
@@ -1060,5 +1462,106 @@ pub fn cmd_logs(ctx: &mut Ctx, args: &[String], stop: &dyn Fn() -> bool) {
             }
             Err(e) => err_prefix(&e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn add_requires_cmd() {
+        assert!(parse_svc_args(&a(&["--port", "8000"]), true).is_err());
+    }
+
+    #[test]
+    fn add_parses_all_flags() {
+        let o = parse_svc_args(
+            &a(&[
+                "--cmd", "java -jar x.jar",
+                "--dir", "D:/w",
+                "--env", "A=1", "--env", "B=2",
+                "--port", "8000",
+                "--order", "-3",
+                "--deps", "db,cache",
+                "--wait", "45",
+                "--build", "mvn.cmd package",
+                "--build-timeout", "900",
+                "--classpath", "target/classes;lib/*",
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(o.command.as_deref(), Some("java -jar x.jar"));
+        assert_eq!(o.workdir.as_deref(), Some("D:/w"));
+        assert_eq!(o.env_upsert.get("A").map(String::as_str), Some("1"));
+        assert_eq!(o.env_upsert.len(), 2);
+        assert_eq!(o.port, Some(Some(8000)));
+        assert_eq!(o.order, Some(-3));
+        assert_eq!(o.depends_on, Some(vec!["db".to_string(), "cache".to_string()]));
+        assert_eq!(o.wait_secs, Some(Some(45)));
+        assert_eq!(o.build_command.as_deref(), Some("mvn.cmd package"));
+        assert_eq!(o.build_timeout_secs, Some(Some(900)));
+        assert_eq!(o.classpath, Some(vec!["target/classes".to_string(), "lib/*".to_string()]));
+    }
+
+    #[test]
+    fn add_rejects_bad_values() {
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--port", "0"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--port", "99999"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--wait", "0"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--wait", "601"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--wait", "60"]), true).is_err(), "wait 配置而 port 未配置应报错");
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--build-timeout", "0"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--build", ""]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--deps", "  "]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--env", "=V"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--env", "A"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd", "x", "--oops"]), true).is_err());
+        assert!(parse_svc_args(&a(&["--cmd"]), true).is_err(), "缺值报错");
+    }
+
+    #[test]
+    fn edit_defaults_to_keep_and_zero_clears() {
+        let o = parse_svc_args(
+            &a(&["--port", "0", "--deps", "", "--build", "", "--wait", "0", "--build-timeout", "0", "--dir", ""]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(o.port, Some(None));
+        assert_eq!(o.depends_on, Some(vec![]));
+        assert_eq!(o.build_command, Some(String::new()));
+        assert_eq!(o.wait_secs, Some(None));
+        assert_eq!(o.build_timeout_secs, Some(None));
+        assert_eq!(o.workdir, Some(String::new()));
+        // 全缺省 = 无修改（edit 应用层据此拒绝空操作）
+        let o = parse_svc_args(&[], false).unwrap();
+        assert!(o.command.is_none() && o.port.is_none() && o.order.is_none());
+    }
+
+    #[test]
+    fn edit_classpath_merge_and_split() {
+        let o = parse_svc_args(&a(&["--classpath", "a;b", "--classpath", ";c;"]), false).unwrap();
+        assert_eq!(o.classpath, Some(vec!["a".to_string(), "b".to_string(), "c".to_string()]));
+        let o = parse_svc_args(&a(&["--classpath", ""]), false).unwrap();
+        assert_eq!(o.classpath, Some(vec![]));
+    }
+
+    #[test]
+    fn add_classpath_split_and_trim() {
+        let o = parse_svc_args(&a(&["--cmd", "x", "--classpath", "a; b ;c"]), true).unwrap();
+        assert_eq!(o.classpath, Some(vec!["a".to_string(), "b".to_string(), "c".to_string()]));
+    }
+
+    #[test]
+    fn edit_accepts_empty_name_and_env_del() {
+        let o = parse_svc_args(&a(&["--name", "新名", "--env", "A=", "--env-del", "OLD"]), false).unwrap();
+        assert_eq!(o.name.as_deref(), Some("新名"));
+        assert_eq!(o.env_upsert.get("A").map(String::as_str), Some(""));
+        assert_eq!(o.env_del, vec!["OLD".to_string()]);
     }
 }
