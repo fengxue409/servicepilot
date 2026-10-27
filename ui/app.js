@@ -901,8 +901,8 @@ function renderPhPorts(owners) {
   for (const o of owned) {
     const row = document.createElement("div");
     row.className = "port-row";
-    // 端口号与服务名徽标分属两个内层 span：列宽不够时各自省略号截断，
-    // 徽标不会溢出压到相邻 PID 列（全名保留在 title 里悬停可看）
+    // 端口号与服务名徽标分属两个内层 span：端口号禁止收缩保证完整显示，
+    // 空间不足时压缩量全部转嫁给徽标（省略号截断，不溢出压到相邻 PID 列，全名在 title 里悬停可看）
     const num = el("span", "", "port-num mono");
     num.appendChild(el("span", String(o.port), "port-plain"));
     for (const sid of mine.get(o.port)) {

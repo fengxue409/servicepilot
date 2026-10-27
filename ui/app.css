@@ -541,7 +541,7 @@ body {
 }
 .port-row {
   display: grid;
-  grid-template-columns: 130px 90px 1fr 64px;
+  grid-template-columns: 156px 72px 1fr 64px;
   gap: 10px;
   align-items: center;
   padding: 5px 2px;
@@ -557,7 +557,8 @@ body {
   border-bottom: 1px solid var(--border);
   font-weight: 400;
 }
-/* 端口号 + 服务名徽标同行：flex 收缩，超宽时各自省略号截断（全名在 title） */
+/* 端口号 + 服务名徽标同行：端口号禁止收缩保证完整显示，
+   空间不足时全部压缩量转嫁给徽标（省略号截断，全名在 title） */
 .port-num {
   color: var(--text);
   display: flex;
@@ -566,8 +567,7 @@ body {
   overflow: hidden;
 }
 .port-plain {
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 0 0 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
