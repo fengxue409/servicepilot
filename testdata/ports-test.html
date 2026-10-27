@@ -36,7 +36,9 @@
         <button class="btn btn-ghost btn-icon" id="btn-settings" title="设置">⚙</button>
       </div>
       <nav id="svc-tree" class="svc-tree"></nav>
-      <div class="side-foot" id="side-foot"></div>
+      <div class="side-foot" id="side-foot" title="点击检查更新">
+        <span id="ver-text"></span><em class="upd-dot hidden" id="upd-dot" title="发现新版本，点击查看"></em>
+      </div>
     </aside>
 
     <main class="main">
@@ -242,6 +244,28 @@
       <div class="modal-foot">
         <button class="btn btn-danger" id="btn-confirm-ok">确认</button>
         <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 升级窗口（点击左下角版本号 / 启动发现新版本） -->
+  <div class="overlay hidden" id="modal-upgrade">
+    <div class="modal modal-sm">
+      <div class="modal-title">软件升级</div>
+      <div class="upg-rows">
+        <div class="upg-row"><span class="upg-label">当前版本</span><span class="mono" id="upg-cur"></span></div>
+        <div class="upg-row"><span class="upg-label">最新版本</span><span class="mono" id="upg-latest"></span></div>
+        <div class="upg-row"><span class="upg-label">安装包</span><span class="mono" id="upg-size"></span></div>
+      </div>
+      <div class="upg-notes" id="upg-notes"></div>
+      <div class="upg-progress hidden" id="upg-progress">
+        <div class="upg-bar"><div class="upg-bar-fill" id="upg-bar-fill"></div></div>
+        <div class="upg-phase" id="upg-phase">准备中…</div>
+      </div>
+      <div class="upg-error hidden" id="upg-error"></div>
+      <div class="modal-foot">
+        <button class="btn btn-green" id="btn-upgrade-now">立即升级</button>
+        <button class="btn btn-ghost" id="btn-upgrade-later">稍后提醒</button>
       </div>
     </div>
   </div>
@@ -519,10 +543,12 @@ window.__TAURI__ = {
     await sleep(30);
     const r10 = busyRows()[0];
     const numEl = r10.querySelector(".port-num");
+    const plain10 = r10.querySelector(".port-plain");
     const badge10 = r10.querySelector(".port-badge");
     const pidEl = r10.children[1]; // 第 2 列 = PID
     t("S10 徽标截断不溢出端口列", badge10.getBoundingClientRect().right <= numEl.getBoundingClientRect().right + 1);
     t("S10 端口列不与PID列重叠", numEl.getBoundingClientRect().right <= pidEl.getBoundingClientRect().left + 1);
+    t("S10 端口号完整不截断", plain10.scrollWidth <= plain10.clientWidth && plain10.textContent === "8000");
     t("S10 ellipsis样式生效", getComputedStyle(badge10).textOverflow === "ellipsis" && getComputedStyle(numEl).overflow === "hidden");
     t("S10 徽标title保留全名", badge10.title.includes("svc-a-very-long-service-name-for-overflow"));
     t("S10 PID完整可读", pidEl.textContent === "3001");
@@ -538,4 +564,3 @@ window.__TAURI__ = {
   </script>
 </body>
 </html>
-    t("S10 端口号完整不截断", plain10.scrollWidth <= plain10.clientWidth && plain10.textContent === "8000");

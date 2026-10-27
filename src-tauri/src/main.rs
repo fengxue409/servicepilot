@@ -859,6 +859,11 @@ fn set_settings(
 }
 
 fn main() {
+    // 自更新重启接力：旧实例刚交换完 exe 拉起本进程，给它一拍时间完成退出
+    //（托盘图标/退出清扫/端口释放），避免两代进程短暂并存争抢资源
+    if std::env::var("SP_UPDATE_RELAUNCH").as_deref() == Ok("1") {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
     // 上次自更新遗留的 *.exe.old（运行中的 exe 只能改名不能删除，这里收尾）
     updater::clean_old_exe();
     let data_dir = util::data_dir();
@@ -971,6 +976,7 @@ fn main() {
             app_version,
             check_update,
             perform_update,
+            update_progress,
             vcs_ignore_read,
             vcs_ignore_save,
             vcs_ignore_exclude
@@ -1041,13 +1047,30 @@ fn check_update(state: tauri::State<AppState>) -> Result<updater::UpdateInfo, St
     updater::check(env!("CARGO_PKG_VERSION"), &token)
 }
 
-/// 执行更新：下载安装包→解压→原地交换→拉起新实例；本进程随后退出
+/// 执行更新：下载安装包→解压→原地交换→拉起新实例；本进程随后退出。
+/// async + spawn_blocking：下载分钟级耗时，同步命令会占死主线程，
+/// 前端 update_progress 轮询命令就永远轮不到执行。
 #[tauri::command]
-fn perform_update(app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<String, String> {
+async fn perform_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<String, String> {
     let token = state.settings.lock().unwrap().github_token.trim().to_string();
-    let ver = updater::perform(&token, env!("CARGO_PKG_VERSION"))?;
+    let ver = tauri::async_runtime::spawn_blocking(move || updater::perform(&token, env!("CARGO_PKG_VERSION")))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))??;
+    // 拉起新实例再退出：SP_UPDATE_RELAUNCH 让新实例先睡一拍，等旧进程退出
+    // 释放单实例资源（托盘图标/端口/文件锁）后再继续初始化
+    if let Ok(cur) = std::env::current_exe() {
+        let _ = std::process::Command::new(&cur)
+            .env("SP_UPDATE_RELAUNCH", "1")
+            .spawn();
+    }
     app.exit(0);
     Ok(ver)
+}
+
+/// 更新进度快照（前端 400ms 轮询；phase 见 updater::UpdateProgress）
+#[tauri::command]
+fn update_progress() -> updater::UpdateProgress {
+    updater::progress()
 }
 
 /// 系统托盘：左键显示主窗口，右键菜单（打开主界面 / 退出应用）

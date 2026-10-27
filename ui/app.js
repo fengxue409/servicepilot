@@ -14,7 +14,7 @@ const ui = {
   logPath: $("log-path"),
   autoscroll: $("autoscroll"),
   toast: $("toast"),
-  sideFoot: $("side-foot"),
+  sideFoot: $("side-foot"), // 保留引用：测试桩直接点这个元素触发检查更新
   fontVal: $("font-val"),
 };
 
@@ -150,12 +150,123 @@ $("font-minus").addEventListener("click", () => adjustLogFont(-1));
 $("font-plus").addEventListener("click", () => adjustLogFont(1));
 
 // ---------------- 检查更新 / 自更新 ----------------
-let latestUpdate = null; // check_update 结果缓存
+let latestUpdate = null; // check_update 结果缓存（升级窗口与版本号红点共用）
+let upgradeBusy = false; // 升级执行中：禁用按钮、允许随时重开升级窗口看进度
+
+function setUpdDot(on) {
+  $("upd-dot").classList.toggle("hidden", !on);
+}
 
 function setUpdateUI(text, showDoBtn) {
   $("upd-desc").textContent = text;
   $("btn-do-update").classList.toggle("hidden", !showDoBtn);
 }
+
+// 打开升级窗口：填充版本信息与说明；升级进行中则保持进度区可见
+function openUpgradeModal(u) {
+  $("upg-cur").textContent = "v" + u.current;
+  $("upg-latest").textContent = "v" + u.latest;
+  $("upg-size").textContent = u.size ? fmtSize(u.size) : "—";
+  // 说明为 Markdown 原文，按预排版文本展示（只取前 60 行防止超长 Release 撑爆弹窗）
+  const notes = String(u.notes || "");
+  const lines = notes.split("\n");
+  $("upg-notes").textContent = lines.length > 60 ? lines.slice(0, 60).join("\n") + "\n…" : notes || "（无更新说明）";
+  $("btn-upgrade-now").disabled = upgradeBusy;
+  $("btn-upgrade-later").disabled = upgradeBusy;
+  $("btn-upgrade-now").classList.toggle("hidden", !u.has_update);
+  $("upg-progress").classList.toggle("hidden", !upgradeBusy);
+  $("upg-error").classList.toggle("hidden", upgradeBusy);
+  openModal("modal-upgrade");
+}
+
+// 版本号点击：有缓存的新版本直接弹窗，否则现场检查一轮（无更新 → toast）
+async function onVersionClick() {
+  if (upgradeBusy) {
+    openUpgradeModal(latestUpdate);
+    return;
+  }
+  if (latestUpdate && latestUpdate.has_update) {
+    openUpgradeModal(latestUpdate);
+    return;
+  }
+  const foot = $("side-foot");
+  foot.style.opacity = ".5";
+  try {
+    const u = await invoke("check_update");
+    latestUpdate = u;
+    setUpdDot(u.has_update);
+    if (u.has_update) {
+      openUpgradeModal(u);
+    } else {
+      toast(`当前已是最新版本 v${u.current}`, false);
+    }
+  } catch (err) {
+    toast(`检查更新失败：${err}`, true);
+  } finally {
+    foot.style.opacity = "";
+  }
+}
+$("side-foot").addEventListener("click", onVersionClick);
+
+$("btn-upgrade-later").addEventListener("click", () => closeModal("modal-upgrade"));
+
+// 进度条渲染：total 已知按百分比，未知走不确定态滑动条
+function renderUpgradeProgress(p) {
+  const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : null;
+  const label = { download: "下载安装包", extract: "解压安装包", swap: "替换程序文件", done: "完成，正在重启" }[p.phase] || p.phase;
+  $("upg-phase").textContent =
+    p.phase === "download" && pct !== null
+      ? `下载安装包 ${pct}%（${fmtSize(p.downloaded)} / ${fmtSize(p.total)}）`
+      : `${label}…`;
+  $("upg-bar-fill").style.width = pct === null ? "100%" : pct + "%";
+  $("upg-bar-fill").classList.toggle("upg-indeterminate", pct === null);
+}
+
+// 升级结束（失败）：恢复按钮 + 错误落到窗口内错误区
+function upgradeFail(msg) {
+  upgradeBusy = false;
+  $("btn-upgrade-now").disabled = false;
+  $("btn-upgrade-later").disabled = false;
+  const errBox = $("upg-error");
+  errBox.textContent = msg;
+  errBox.classList.remove("hidden");
+}
+
+$("btn-upgrade-now").addEventListener("click", async () => {
+  if (!latestUpdate?.has_update || upgradeBusy) return;
+  upgradeBusy = true;
+  $("btn-upgrade-now").disabled = true;
+  $("btn-upgrade-later").disabled = true;
+  $("upg-error").classList.add("hidden");
+  $("upg-progress").classList.remove("hidden");
+  renderUpgradeProgress({ phase: "download", downloaded: 0, total: latestUpdate.size || 0 });
+  toast("正在下载并更新，完成后应用将自动重启…", false);
+  // 进度轮询：perform_update 在后端阻塞线程里跑，用独立命令读全局进度状态
+  const poll = setInterval(async () => {
+    try {
+      const p = await invoke("update_progress");
+      renderUpgradeProgress(p);
+      // done 不在此收尾：后端成功后拉起新实例并退出本进程，界面随即关闭；
+      // 若进程退出导致 invoke 中断报错，进度停留在 done 也是可接受终态
+      if (p.phase === "failed") {
+        clearInterval(poll);
+        upgradeFail(p.error || "更新失败");
+      }
+    } catch (_) { /* 后端退出瞬间 invoke 会失败，忽略等下一轮 */ }
+  }, 400);
+  try {
+    await invoke("perform_update");
+  } catch (err) {
+    clearInterval(poll);
+    // 正常成功路径后端直接退进程，到不了这里；只有失败才带错误回来。
+    // 退出瞬间的中断报错要甄别：进度已 done 就不算失败
+    const p = await invoke("update_progress").catch(() => null);
+    if (!p || p.phase !== "done") {
+      upgradeFail(`更新失败：${err}`);
+      toast(`更新失败: ${err}`, true);
+    }
+  }
+});
 
 $("set-token").addEventListener("change", (e) => saveSettings({ github_token: e.target.value.trim() }));
 
@@ -165,6 +276,7 @@ $("btn-check-update").addEventListener("click", async (e) => {
   btn.textContent = "检查中…";
   try {
     latestUpdate = await invoke("check_update");
+    setUpdDot(latestUpdate.has_update);
     if (latestUpdate.has_update) {
       setUpdateUI(`发现新版本 v${latestUpdate.latest}（当前 v${latestUpdate.current}），可下载更新`, true);
     } else {
@@ -178,21 +290,9 @@ $("btn-check-update").addEventListener("click", async (e) => {
   }
 });
 
-$("btn-do-update").addEventListener("click", async (e) => {
-  if (!latestUpdate?.has_update) return;
-  const btn = e.currentTarget;
-  btn.disabled = true;
-  btn.textContent = "下载更新中…";
-  toast("正在下载并更新，完成后应用将自动重启…", false);
-  try {
-    // 更新成功后后端会拉起新实例并退出本进程，这里的 await 可能等不到响应
-    await invoke("perform_update");
-  } catch (err) {
-    // 正常重启路径后端直接退进程，到不了这里；只有失败才会带错误回来
-    toast(`更新失败: ${err}`, true);
-    btn.disabled = false;
-    btn.textContent = "下载并更新";
-  }
+// 设置面板「下载并更新」统一走升级窗口：进度展示与失败提示只维护一份
+$("btn-do-update").addEventListener("click", () => {
+  if (latestUpdate?.has_update) openUpgradeModal(latestUpdate);
 });
 
 // ---------------- 渲染：侧栏 ----------------
@@ -2288,7 +2388,7 @@ async function init() {
   // 侧栏左下角版本号（后端返回，与 Cargo.toml 同源）
   invoke("app_version")
     .then((v) => {
-      ui.sideFoot.textContent = `ServicePilot v${v}`;
+      $("ver-text").textContent = `ServicePilot v${v}`;
       $("upd-cur").textContent = `v${v}`;
     })
     .catch(() => {});
@@ -2301,10 +2401,12 @@ async function init() {
   setInterval(refresh, 1200);
   setInterval(pollLog, 500);
   setupWebViewWatchdog();
-  // 启动静默检查更新：配置了 Token 且有新版本时提示一次（失败静默）
+  // 启动静默检查更新：发现新版本 → 版本号旁挂红点并提示一次（失败静默）
   invoke("check_update")
     .then((u) => {
-      if (u.has_update) toast(`发现新版本 v${u.latest}，可在「设置 → 软件更新」中升级`, false);
+      latestUpdate = u;
+      setUpdDot(u.has_update);
+      if (u.has_update) toast(`发现新版本 v${u.latest}，点击左下角版本号查看`, false);
     })
     .catch(() => {});
 }
