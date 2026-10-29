@@ -61,6 +61,12 @@ fn main() {
         "start" => commands::cmd_start(&mut ctx, &args[1..]),
         "stop" => commands::cmd_stop(&mut ctx, &args[1..]),
         "restart" => commands::cmd_restart(&mut ctx, &args[1..]),
+        // redeploy：AI 推荐工作流一键化；失败走非零退出码供脚本判定
+        "redeploy" => {
+            if !commands::cmd_redeploy(&mut ctx, &args[1..]) {
+                std::process::exit(1);
+            }
+        }
         "ws" => commands::ws_cmd(&mut ctx, &args[1..]),
         "vcs" => match args.get(1).map(|s| s.as_str()) {
             Some("log") => commands::vcs_log_cmd(&mut ctx, &args[2..]),

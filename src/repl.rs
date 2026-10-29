@@ -134,6 +134,10 @@ pub fn run(mut ctx: Ctx) {
                 commands::cmd_restart(&mut ctx, &args[1..]);
                 false
             }
+            "redeploy" => {
+                commands::cmd_redeploy(&mut ctx, &args[1..]);
+                false
+            }
             "ws" => {
                 commands::ws_cmd(&mut ctx, &args[1..]);
                 false

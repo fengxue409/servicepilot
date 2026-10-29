@@ -327,6 +327,11 @@ impl Manager {
         self.crashes.iter().find(|c| c.key == *key)
     }
 
+    /// 进程存活探测（redeploy 编排等待旧进程真正退出用；不依赖外部命令）
+    pub fn process_alive(pid: u32) -> bool {
+        win_job::pid_alive(pid)
+    }
+
     pub fn state_of(&mut self, key: &ServiceKey) -> Option<(RunState, Option<u32>, Option<DateTime<Local>>)> {
         self.poll();
         self.running.get(key).map(|r| {

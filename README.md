@@ -132,13 +132,23 @@ cd src-tauri && cargo build --release  # 产物: src-tauri/target/release/servic
 "F:/mytools/ServicePilot/ServicePilot.exe" stop  TTV3/backend-dev            # 停止
 ```
 
-AI/脚本自行控制编译的场景：先 `svc build` 只编译不启动，再 `--no-build` 免构建拉起/重启，
-省去启动路径里的重复构建：
+AI/脚本自行控制编译的场景（推荐工作流）：`redeploy` 一键完成「停止 → 等旧进程
+真正退出 → 启动前构建 → 免构建启动 → 端口就绪等待」，任一步失败输出原因并以
+**退出码 1** 结束（AI/脚本拿确定性信号，成功为 0）：
 
 ```bash
-"F:/mytools/ServicePilot/ServicePilot.exe" svc build TTV3/backend-dev                       # 只编译
-"F:/mytools/ServicePilot/ServicePilot.exe" restart TTV3/backend-dev --no-build              # 免构建重启
-"F:/mytools/ServicePilot/ServicePilot.exe" start  TTV3/backend-dev --no-build --wait 60     # 免构建启动+等就绪
+"F:/mytools/ServicePilot/ServicePilot.exe" redeploy TTV3/backend-dev --wait 90
+# 外部已自行编译好（如 IDE/手工 mvn）时跳过构建：
+"F:/mytools/ServicePilot/ServicePilot.exe" redeploy TTV3/backend-dev --no-build --wait 90
+```
+
+等价的手工分步操作（redeploy 就是它们的编排）：
+
+```bash
+"F:/mytools/ServicePilot/ServicePilot.exe" stop  TTV3/backend-dev                       # 停止
+"F:/mytools/ServicePilot/ServicePilot.exe" svc build TTV3/backend-dev                   # 只编译
+"F:/mytools/ServicePilot/ServicePilot.exe" restart TTV3/backend-dev --no-build          # 免构建重启
+"F:/mytools/ServicePilot/ServicePilot.exe" start  TTV3/backend-dev --no-build --wait 60 # 免构建启动+等就绪
 ```
 
 ### 构建互斥与 devtools 冲突规避（v1.0.8 起）

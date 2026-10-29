@@ -57,6 +57,10 @@ CLI 与 GUI 共享运行状态，任一侧启动的服务在另一侧可见可�
   stop   <项目>/<服务> | <项目> | --all   停止（<项目> 按依赖逆序停止）
   restart <项目>/<服务> | <项目> | --all [--no-build]
         重启（--no-build 跳过启动前构建，仅单服务）
+  redeploy <项目>/<服务> [--no-build] [--wait <秒>]
+        一键重新部署（AI 推荐工作流）：停止（如在跑）→ 等旧进程真正退出 →
+        启动前构建（--no-build 跳过）→ 免构建启动 → 端口就绪等待（默认 60 秒）；
+        任一步失败输出原因并以退出码 1 结束（AI/脚本拿确定性信号）
   status | list                       服务状态总览（STATE/PID/运行时长；
                                       异常退出的服务附带失败原因摘要）
 工作空间与版本控制
@@ -1542,6 +1546,192 @@ pub fn cmd_restart(ctx: &mut Ctx, args: &[String]) {
     run_action(ctx, spec, "restart", no_build);
 }
 
+// ---------------- redeploy：AI 推荐工作流一键化 ----------------
+
+/// 解析 redeploy 参数：单个服务 spec + --no-build + --wait <秒>（默认 60）
+fn parse_redeploy_args(args: &[String]) -> Result<(Option<String>, bool, u64), String> {
+    let mut spec: Option<String> = None;
+    let mut no_build = false;
+    let mut wait = 60u64;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-build" => no_build = true,
+            "--wait" | "-w" => {
+                match args.get(i + 1).and_then(|s| s.parse::<u64>().ok()).filter(|n| (1..=600).contains(n)) {
+                    Some(v) => {
+                        wait = v;
+                        i += 1;
+                    }
+                    None => return Err("--wait 需要跟 1~600 的秒数，如 --wait 60".into()),
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("未知参数 \"{s}\"（支持 --no-build / --wait <秒>）")),
+            s => {
+                if spec.is_some() {
+                    return Err(format!("多余的参数 \"{s}\"；redeploy 仅支持单个服务（用 项目/服务 全名）"));
+                }
+                spec = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok((spec, no_build, wait))
+}
+
+/// redeploy <项目>/<服务> [--no-build] [--wait <秒>]：AI 推荐工作流一键化。
+/// 停止（如在跑）→ 等旧进程真正退出 → 启动前构建（--no-build 跳过）→ 免构建启动
+/// → 端口就绪等待；端口超时则从 svc.log 提取启动失败原因。任一步失败返回 false
+/// （一次性命令模式据此 exit(1)，AI/脚本拿确定性信号；REPL 忽略返回值）。
+pub fn cmd_redeploy(ctx: &mut Ctx, args: &[String]) -> bool {
+    let (spec, no_build, wait_secs) = match parse_redeploy_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            err_prefix(&e);
+            return false;
+        }
+    };
+    let Some(spec) = spec else {
+        err_prefix("用法: redeploy <项目>/<服务> [--no-build] [--wait <秒>]");
+        return false;
+    };
+    let keys = match resolve_keys(ctx, &spec) {
+        Ok(k) => k,
+        Err(e) => {
+            err_prefix(&e);
+            return false;
+        }
+    };
+    if keys.len() != 1 {
+        err_prefix(&format!("redeploy 需要唯一定位服务，\"{spec}\" 匹配到 {} 个（用 项目/服务 全名）", keys.len()));
+        return false;
+    }
+    let key = keys[0].clone();
+    let Some(cfg) = ctx
+        .store
+        .find_project(&key.proj)
+        .and_then(|p| p.services.iter().find(|s| s.id == key.svc))
+        .cloned()
+    else {
+        err_prefix(&format!("未找到服务 {}", key.display()));
+        return false;
+    };
+    let log_file = Manager::log_path(&ctx.data_dir, &key);
+
+    // 第 1 步：停止运行中的服务，并等旧进程真正退出
+    if matches!(ctx.manager.state_of(&key), Some((RunState::Running, _, _))) {
+        let old_pid = ctx.manager.state_of(&key).and_then(|(_, p, _)| p);
+        println!("{}[1/4] 停止运行中的服务 {}…{}", GRAY, key.display(), RESET);
+        let r = match ipc::try_forward(&ctx.data_dir, "stop", &key.display()) {
+            Some(Ok(msg)) => {
+                ok_prefix(&format!("[GUI 代执行] {msg}"));
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            None => ctx.manager.stop(&ctx.data_dir, &key).map(|msg| {
+                ok_prefix(&msg);
+            }),
+        };
+        if let Err(e) = r {
+            err_prefix(&format!("{}: 停止失败: {}", key.display(), e));
+            return false;
+        }
+        // stop 的进程终止是异步收尾：devtools 竞态窗口内绝不能开始 clean，
+        // 必须等旧进程真正退出（PID 探测，不依赖本地子进程句柄）
+        if let Some(pid) = old_pid {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Manager::process_alive(pid) {
+                if Instant::now() >= deadline {
+                    err_prefix(&format!(
+                        "旧进程 {pid} 在 30 秒内仍未退出，取消构建（devtools 竞态防护）；可用 ports kill-pid {pid} --yes 强杀后重试"
+                    ));
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            ok_prefix(&format!("旧进程 {pid} 已退出"));
+        }
+    } else {
+        println!("{}[1/4] 服务未在运行，跳过停止{}", GRAY, RESET);
+    }
+
+    // 第 2 步：启动前构建（--no-build 跳过；构建锁 + Maven 探测由 run_build 内置）
+    if no_build {
+        println!("{}[2/4] --no-build：跳过构建（假定部署物已就位）{}", GRAY, RESET);
+    } else if cfg.build_command.trim().is_empty() {
+        println!("{}[2/4] 未配置构建命令，跳过构建{}", GRAY, RESET);
+    } else {
+        println!("{}[2/4] 构建 {}:{} {}{}", GRAY, key.display(), RESET, CYAN, RESET);
+        println!("  {}", cfg.build_command);
+        let wd = if !cfg.workdir.trim().is_empty() {
+            let wd = PathBuf::from(cfg.workdir.trim());
+            if !wd.is_dir() {
+                err_prefix(&format!("{}: 工作目录不存在: {}", key.display(), wd.display()));
+                return false;
+            }
+            Some(wd)
+        } else {
+            None
+        };
+        if let Some(parent) = log_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match servicepilot::manager::run_build(&cfg, wd.as_deref(), &log_file) {
+            Ok(secs) => ok_prefix(&format!("构建完成（耗时 {secs} 秒）")),
+            Err(e) => {
+                err_prefix(&format!("{}: 构建失败: {}", key.display(), e));
+                return false;
+            }
+        }
+    }
+
+    // 第 3 步：免构建启动（优先转交 GUI 守护进程，服务才能脱离受限终端存活）
+    println!("{}[3/4] 启动服务 {}…{}", GRAY, key.display(), RESET);
+    let r = match ipc::try_forward(&ctx.data_dir, "start-nobuild", &key.display()) {
+        Some(Ok(msg)) => Ok(format!("[GUI 代执行] {msg}")),
+        Some(Err(e)) => Err(e),
+        None => ctx.manager.start_skip_build(&ctx.store, &ctx.data_dir, &key),
+    };
+    let start_msg = match r {
+        Ok(msg) => {
+            ok_prefix(&msg);
+            msg
+        }
+        Err(e) => {
+            err_prefix(&format!("{}: 启动失败: {}", key.display(), e));
+            return false;
+        }
+    };
+    let _ = start_msg;
+
+    // 第 4 步：端口就绪等待；超时提取启动失败原因
+    match cfg.port {
+        None => {
+            ok_prefix(&format!("服务 {} 重新部署完成（未配置端口，跳过就绪等待）", key.display()));
+            true
+        }
+        Some(port) => {
+            println!("{}[4/4] 等待端口 {port} 就绪（最多 {wait_secs} 秒）…{}", GRAY, RESET);
+            if wait_port_ready(port, Duration::from_secs(wait_secs)) {
+                ok_prefix(&format!("服务 {} 重新部署完成（端口 {port} 就绪）", key.display()));
+                true
+            } else {
+                // 给日志一点落盘时间再提取失败原因
+                std::thread::sleep(Duration::from_secs(2));
+                err_prefix(&format!("端口 {port} 在 {wait_secs} 秒内未就绪"));
+                match servicepilot::manager::extract_fail_reason(&log_file) {
+                    Some(reason) => err_prefix(&format!("└ 启动失败原因: {reason}")),
+                    None => err_prefix(&format!(
+                        "└ 日志中未提取到启动失败原因（进程可能仍在启动中；查日志: logs {}）",
+                        key.display()
+                    )),
+                }
+                false
+            }
+        }
+    }
+}
+
 /// 状态总览表（无服务的项目也要列出，否则「添加了项目却看不到」）
 pub fn cmd_status(ctx: &mut Ctx) {
     ctx.manager.poll();
@@ -1803,5 +1993,51 @@ mod wait_tests {
             l.local_addr().unwrap().port()
         };
         assert!(!wait_port_ready(port, Duration::from_millis(600)));
+    }
+}
+
+#[cfg(test)]
+mod redeploy_tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_spec_flags_and_default_wait() {
+        let (spec, no_build, wait) = parse_redeploy_args(&a(&["TTV3/backend-dev"])).unwrap();
+        assert_eq!(spec.as_deref(), Some("TTV3/backend-dev"));
+        assert!(!no_build);
+        assert_eq!(wait, 60);
+    }
+
+    #[test]
+    fn parses_no_build_and_wait() {
+        let (spec, no_build, wait) = parse_redeploy_args(&a(&["p/s", "--no-build", "--wait", "90"])).unwrap();
+        assert_eq!(spec.as_deref(), Some("p/s"));
+        assert!(no_build);
+        assert_eq!(wait, 90);
+    }
+
+    #[test]
+    fn rejects_out_of_range_wait() {
+        assert!(parse_redeploy_args(&a(&["p/s", "--wait", "0"])).is_err());
+        assert!(parse_redeploy_args(&a(&["p/s", "--wait", "601"])).is_err());
+        assert!(parse_redeploy_args(&a(&["p/s", "--wait"])).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_flag_and_extra_spec() {
+        assert!(parse_redeploy_args(&a(&["p/s", "--frobnicate"])).is_err());
+        assert!(parse_redeploy_args(&a(&["p/s", "p2/s2"])).is_err());
+    }
+
+    #[test]
+    fn empty_args_ok_with_no_spec() {
+        let (spec, no_build, wait) = parse_redeploy_args(&a(&[])).unwrap();
+        assert!(spec.is_none());
+        assert!(!no_build);
+        assert_eq!(wait, 60);
     }
 }
