@@ -1,11 +1,13 @@
 //! 命令实现：REPL 与一次性子命令共用。
 
+use servicepilot::ipc;
 use servicepilot::manager::{Manager, RunState, ServiceKey};
 use servicepilot::logsink;
 use servicepilot::orchestrate;
 use servicepilot::store::{unique_clone_id, Project, ServiceCfg, Store};
 use servicepilot::util::{self, color::*};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub struct Ctx {
     pub store: Store,
@@ -45,12 +47,14 @@ ServicePilot 命令一览
                                      （占用行含 PID/进程名，空闲行单独标注）
   ports kill-port <端口> [--yes]     清理占用指定端口的进程（--yes 跳过确认）
   ports kill-pid <PID> [--yes]       按 PID 强制结束进程（--yes 跳过确认）
-运行控制
-  start  <项目>/<服务> | <项目> | --all   启动；<项目> = 一键启动（按依赖顺序
-        启动 + 端口就绪等待，任一失败自动回滚本次已启动的服务）
+运行控制（服务均为后台守护式：启动后 CLI 立即返回，终端不被占用；
+CLI 与 GUI 共享运行状态，任一侧启动的服务在另一侧可见可停）
+  start  <项目>/<服务> | <项目> | --all [--wait <秒>]
+        启动；<项目> = 一键启动（按依赖顺序启动 + 端口就绪等待，任一失败自动
+        回滚本次已启动的服务）；单服务加 --wait <秒> 则轮询端口就绪后才返回
   stop   <项目>/<服务> | <项目> | --all   停止（<项目> 按依赖逆序停止）
   restart <项目>/<服务> | <项目> | --all  重启
-  status | list                       服务状态总览
+  status | list                       服务状态总览（STATE/PID/运行时长）
 工作空间与版本控制
   ws bind <项目> <目录>               绑定工作空间（本地工作目录）
   ws unbind <项目>                    解除绑定
@@ -58,7 +62,7 @@ ServicePilot 命令一览
   vcs log <项目> [条数]               提交历史（作者/时间/信息/变更文件）
   vcs status <项目>                   待提交（未提交）变更列表
 日志
-  logs <项目>/<服务> [行数]           查看最近日志（默认 50 行）
+  logs <项目>/<服务> [行数]           查看最近日志（默认 50 行；logs x/y 3 = 最近 3 行）
   logs -f <项目>/<服务> [行数]        跟读日志（REPL 中按回车退出）；
                                       webpack 进度行自动单行原地刷新，不刷屏
 其他
@@ -1049,15 +1053,25 @@ fn run_action(ctx: &mut Ctx, spec: &str, action: &str) {
         }
     };
     for key in keys {
-        let r = match action {
-            "start" => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
-            "stop" => ctx.manager.stop(&ctx.data_dir, &key),
-            "restart" => ctx.manager.restart(&ctx.store, &ctx.data_dir, &key),
-            _ => Ok(String::new()),
-        };
-        match r {
-            Ok(msg) => ok_prefix(&msg),
-            Err(e) => err_prefix(&format!("{}: {}", key.display(), e)),
+        // 优先转交 GUI 守护进程执行：GUI（用户启动，不受限终端 Job 约束）spawn
+        // 的服务才能脱离 AI 沙箱等受限终端存活；GUI 未在位才本地直启
+        match ipc::try_forward(&ctx.data_dir, action, &key.display()) {
+            Some(r) => match r {
+                Ok(msg) => ok_prefix(&format!("[GUI 代执行] {msg}")),
+                Err(e) => err_prefix(&format!("{}: {}", key.display(), e)),
+            },
+            None => {
+                let r = match action {
+                    "start" => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
+                    "stop" => ctx.manager.stop(&ctx.data_dir, &key),
+                    "restart" => ctx.manager.restart(&ctx.store, &ctx.data_dir, &key),
+                    _ => Ok(String::new()),
+                };
+                match r {
+                    Ok(msg) => ok_prefix(&msg),
+                    Err(e) => err_prefix(&format!("{}: {}", key.display(), e)),
+                }
+            }
         }
     }
 }
@@ -1092,6 +1106,19 @@ fn print_step(ev: &orchestrate::StepEvent, was_tick: &mut bool, last_len: &mut u
 
 /// 项目级一键启动（编排：依赖顺序 + 端口就绪 + 失败回滚）
 fn orchestrate_start(ctx: &mut Ctx, proj_id: &str) -> Result<(), String> {
+    // 优先转交 GUI 守护进程编排（服务由 GUI spawn 才能脱离受限终端存活）
+    if let Some(r) = ipc::try_forward(&ctx.data_dir, "start-project", proj_id) {
+        return match r {
+            Ok(summary) => {
+                ok_prefix(&format!("[GUI 代执行] {summary}"));
+                Ok(())
+            }
+            Err(summary) => {
+                err_prefix(&summary);
+                Err(summary)
+            }
+        };
+    }
     let Some(proj) = ctx.store.find_project(proj_id).cloned() else {
         err_prefix(&format!("未找到项目 \"{}\"", proj_id));
         return Err(format!("未找到项目 \"{}\"", proj_id));
@@ -1115,6 +1142,13 @@ fn orchestrate_start(ctx: &mut Ctx, proj_id: &str) -> Result<(), String> {
 
 /// 项目级一键停止（依赖逆序）
 fn orchestrate_stop(ctx: &mut Ctx, proj_id: &str) {
+    if let Some(r) = ipc::try_forward(&ctx.data_dir, "stop-project", proj_id) {
+        match r {
+            Ok(summary) => ok_prefix(&format!("[GUI 代执行] {summary}")),
+            Err(summary) => err_prefix(&summary),
+        }
+        return;
+    }
     let Some(proj) = ctx.store.find_project(proj_id).cloned() else {
         err_prefix(&format!("未找到项目 \"{}\"", proj_id));
         return;
@@ -1264,6 +1298,29 @@ pub fn vcs_status_cmd(ctx: &mut Ctx, args: &[String]) {
 }
 
 pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
+    // --wait <秒>：单服务启动后轮询端口就绪再返回（AI/脚本拿确定性信号，避免盲等）
+    let mut wait_secs: Option<u64> = None;
+    let mut rest: Vec<String> = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wait" | "-w" => match args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                Some(n @ 1..=600) => {
+                    wait_secs = Some(n);
+                    i += 2;
+                }
+                _ => {
+                    err_prefix("--wait 需要跟 1~600 的秒数，如 --wait 60");
+                    return;
+                }
+            },
+            s => {
+                rest.push(s.to_string());
+                i += 1;
+            }
+        }
+    }
+    let args = rest;
     if args.first().map(|s| s.as_str()) == Some("--all") {
         let projs: Vec<String> = ctx
             .store
@@ -1291,16 +1348,86 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
         return;
     }
     let Some(spec) = args.first() else {
-        err_prefix("用法: start <项目>/<服务> | <项目> | --all");
+        err_prefix("用法: start <项目>/<服务> | <项目> | --all [--wait <秒>]");
         return;
     };
-    // 项目级（含前缀匹配）→ 一键启动编排；否则按单个服务启动
+    // 项目级（含前缀匹配）→ 一键启动编排（本身就带端口就绪等待，--wait 无意义）；否则按单个服务启动
     match ctx.store.resolve_project(spec) {
         Ok(p) => {
             let pid = p.id.clone();
             let _ = orchestrate_start(ctx, &pid);
         }
-        Err(_) => run_action(ctx, spec, "start"),
+        Err(_) => {
+            if wait_secs.is_none() {
+                run_action(ctx, spec, "start");
+                return;
+            }
+            // --wait 路径：需要唯一定位到单服务并取到端口配置
+            let keys = match resolve_keys(ctx, spec) {
+                Ok(k) => k,
+                Err(e) => {
+                    err_prefix(&e);
+                    return;
+                }
+            };
+            if keys.len() != 1 {
+                err_prefix(&format!(
+                    "--wait 需要唯一定位服务，\"{}\" 匹配到 {} 个（用 项目/服务 全名）",
+                    spec,
+                    keys.len()
+                ));
+                return;
+            }
+            let key = keys[0].clone();
+            let port = ctx
+                .store
+                .find_project(&key.proj)
+                .and_then(|p| p.services.iter().find(|s| s.id == key.svc))
+                .and_then(|s| s.port);
+            // 优先 GUI 守护进程代启；GUI 不在位才本地直启
+            let r = match ipc::try_forward(&ctx.data_dir, "start", &key.display()) {
+                Some(Ok(msg)) => Ok(format!("[GUI 代执行] {msg}")),
+                Some(Err(e)) => Err(e),
+                None => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
+            };
+            match r {
+                Ok(msg) => {
+                    ok_prefix(&msg);
+                    let Some(port) = port else {
+                        err_prefix("服务未配置端口，无法等待就绪（用 svc edit 加 --port 后重试）");
+                        return;
+                    };
+                    let secs = wait_secs.unwrap();
+                    println!("{}等待端口 {port} 就绪（最多 {secs} 秒）…{}", GRAY, RESET);
+                    if wait_port_ready(port, Duration::from_secs(secs)) {
+                        ok_prefix(&format!("服务 {} 就绪（端口 {port} 可连接）", key.display()));
+                    } else {
+                        err_prefix(&format!(
+                            "端口 {port} 在 {secs} 秒内未就绪；进程可能仍在启动中（查日志: logs {}）",
+                            key.display()
+                        ));
+                    }
+                }
+                Err(e) => err_prefix(&format!("{}: {}", key.display(), e)),
+            }
+        }
+    }
+}
+
+/// TCP 端口就绪探测：connect 成功即认为服务可接受请求（轮询间隔 300ms）。
+/// 直连 127.0.0.1 的裸 TCP，不受 HTTP 代理环境变量影响。
+pub fn wait_port_ready(port: u16, timeout: Duration) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
@@ -1563,5 +1690,27 @@ mod tests {
         assert_eq!(o.name.as_deref(), Some("新名"));
         assert_eq!(o.env_upsert.get("A").map(String::as_str), Some(""));
         assert_eq!(o.env_del, vec!["OLD".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn port_ready_true_for_listener() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(wait_port_ready(port, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn port_ready_false_when_closed() {
+        // 先绑定拿到空闲端口再释放，确保没有监听者
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(!wait_port_ready(port, Duration::from_millis(600)));
     }
 }

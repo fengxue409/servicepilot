@@ -110,6 +110,28 @@ cd src-tauri && cargo build --release  # 产物: src-tauri/target/release/servic
 
 两种模式命令完全一致。交互模式下 `logs -f` 跟读日志时**按回车退出跟读**（Ctrl+C 会直接退出工具）。
 
+### 后台守护式运行与 GUI 协同（v1.0.5 起）
+
+所有 `start / stop / restart` 都是**后台守护式**：命令立即返回，不占终端。
+
+- **GUI 在运行时（推荐）**：CLI 自动把请求转交 GUI 代执行（本机 IPC，输出标注 `[GUI 代执行]`）。
+  服务由 GUI 持有，跨终端稳定存活；运行状态与日志实时显示在 GUI 界面，CLI 侧
+  `status` / `logs` 随时可查。这也是 AI 沙箱等受限终端（命令结束即回收整棵进程树）
+  下让服务存活的唯一可靠路径——**先开 GUI，再让 CLI 启动**。
+- **GUI 未运行时**：CLI 本地直启兜底（普通终端里同样跨终端存活；受限终端里进程会
+  随命令结束被回收，此时应改走 GUI）。
+- GUI 与 CLI 共享同一份 config/state，**任一侧启动的服务在另一侧可见、可停**；
+  CLI 的 `svc add/edit` 改动即时反映到 GUI（无需重启）。
+
+典型操作方式（以项目 `TTV3` 服务 `backend-dev` 为例）：
+
+```bash
+"F:/mytools/ServicePilot/ServicePilot.exe" start TTV3/backend-dev --wait 60  # 启动（等端口就绪）
+"F:/mytools/ServicePilot/ServicePilot.exe" status                            # 查全部服务状态
+"F:/mytools/ServicePilot/ServicePilot.exe" logs TTV3/backend-dev 3           # 最近 3 行日志
+"F:/mytools/ServicePilot/ServicePilot.exe" stop  TTV3/backend-dev            # 停止
+```
+
 ## 四、数据目录
 
 配置与日志集中存放（目录不存在会自动创建）：
@@ -119,6 +141,7 @@ cd src-tauri && cargo build --release  # 产物: src-tauri/target/release/servic
 ├── config.json        # 项目与服务配置（自动保存，原子写入）
 ├── settings.json      # 应用设置（开机自启/通知/托盘行为/主题）
 ├── state.json         # 运行状态（重启工具后自动重连运行中的进程）
+├── ipc.json           # GUI 的 IPC 端口/令牌（GUI 运行期间存在，供 CLI 转发）
 └── logs/
     └── <项目>/<服务>/svc.log      # 每服务一个日志文件，5MB 轮转，保留 3 份
 ```
@@ -160,17 +183,26 @@ ServicePilot> stop demo               # 一键停止（按依赖逆序）
 服务管理
   svc add <项目> <id> <名称> --cmd <启动命令> [--dir <工作目录>] [--env K=V]...
         [--port <端口>] [--order <n>] [--deps <id,id,...>] [--wait <秒>]
+        [--build <构建命令>] [--build-timeout <秒>] [--classpath <a;b;c>]
+  svc edit <项目> <id> [字段...]          编辑服务配置（省略保留，传空清除）
+  svc build <项目>/<服务> | <项目>        只执行启动前构建（不启动服务）
   svc clone <项目> <id> [新id]            克隆服务（命令/目录/环境/端口/依赖全保留）
   svc rm <项目> <id>                      删除服务
   svc show <项目> <id>                    查看服务配置与状态
   svc mv <项目> <id> up|down              服务上移/下移（界面顺序与启动顺序同步）
+端口检测
+  ports list [项目]                       TCP 监听端口总览（占用行含 PID/进程名）
+  ports kill-port <端口> [--yes]          清理占用指定端口的进程
+  ports kill-pid <PID> [--yes]            按 PID 强制结束进程
 运行控制
-  start   <项目>/<服务> | <项目> | --all  启动（<项目> = 一键启动编排，失败自动回滚）
+  start   <项目>/<服务> | <项目> | --all [--wait <秒>]
+                                          启动（<项目> = 一键启动编排，失败自动回滚；
+                                          单服务加 --wait 则轮询端口就绪后返回）
   stop    <项目>/<服务> | <项目> | --all  停止（<项目> = 依赖逆序一键停止）
   restart <项目>/<服务> | <项目> | --all  重启
   status / list                           全部服务状态总览表（含 PORT 列）
 日志
-  logs <项目>/<服务> [行数]               查看最近日志（默认 50 行）
+  logs <项目>/<服务> [行数]               查看最近日志（默认 50 行；logs x/y 3 = 最近 3 行）
   logs -f <项目>/<服务> [行数]            跟读日志（交互模式按回车退出）
 其他
   save                                    立即保存配置

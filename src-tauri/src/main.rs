@@ -145,9 +145,14 @@ fn build_overview(store: &Store, mgr: &mut Manager) -> OverviewDto {
 async fn overview(state: tauri::State<'_, AppState>) -> Result<OverviewDto, String> {
     let store = state.store.clone();
     let mgr = state.manager.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        // 配置也从磁盘刷新：CLI 的 svc add/edit 要实时反映到界面
+        store.lock().unwrap().data = Store::load(&data_dir).data;
         let store = store.lock().unwrap();
         let mut mgr = mgr.lock().unwrap();
+        // 与 state.json 同步：CLI 启动的服务最迟下个轮询周期出现在界面（可见可停）
+        mgr.sync(&data_dir);
         Ok(build_overview(&store, &mut mgr))
     })
     .await
@@ -161,8 +166,11 @@ async fn svc_start(state: tauri::State<'_, AppState>, key: String) -> Result<Str
     let mgr = state.manager.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = mgr.lock().unwrap();
+        // 先同步再启动：CLI 刚启动的同名服务立刻可见，「已在运行」判定才准确
+        mgr.sync(&data_dir);
         let store = store.lock().unwrap();
-        mgr.lock().unwrap().start(&store, &data_dir, &k)
+        mgr.start(&store, &data_dir, &k)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -174,9 +182,14 @@ async fn svc_stop(state: tauri::State<'_, AppState>, key: String) -> Result<Stri
     let mgr = state.manager.clone();
     let data_dir = state.data_dir.clone();
     // stop 含 taskkill 逐级兜底，可能秒级耗时，同样不能占主线程
-    tauri::async_runtime::spawn_blocking(move || mgr.lock().unwrap().stop(&data_dir, &k))
-        .await
-        .map_err(|e| format!("后台任务失败: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = mgr.lock().unwrap();
+        // 先同步再停：CLI 启动的服务无需等轮询收养即可直接停
+        mgr.sync(&data_dir);
+        mgr.stop(&data_dir, &k)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -186,8 +199,10 @@ async fn svc_restart(state: tauri::State<'_, AppState>, key: String) -> Result<S
     let mgr = state.manager.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = mgr.lock().unwrap();
+        mgr.sync(&data_dir);
         let store = store.lock().unwrap();
-        mgr.lock().unwrap().restart(&store, &data_dir, &k)
+        mgr.restart(&store, &data_dir, &k)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -542,6 +557,9 @@ async fn proj_start(
     let mgr = state.manager.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = mgr.lock().unwrap();
+        // 先同步：CLI 启动的服务尚未收养时，一键启动的端口预检会误报占用
+        mgr.sync(&data_dir);
         // store 锁：只覆盖查表克隆，绝不在编排期间持有
         let proj_obj = {
             let store = store.lock().unwrap();
@@ -549,7 +567,7 @@ async fn proj_start(
         }
         .ok_or_else(|| format!("未找到项目 \"{}\"", proj))?;
         let mut lines: Vec<String> = Vec::new();
-        let r = orchestrate::start_project(&mut mgr.lock().unwrap(), &data_dir, &proj_obj, |e| {
+        let r = orchestrate::start_project(&mut mgr, &data_dir, &proj_obj, |e| {
             if !e.tick {
                 lines.push(e.step.line()); // 总结收集只留里程碑，心跳不入档
             }
@@ -574,13 +592,15 @@ async fn proj_stop(
     let mgr = state.manager.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = mgr.lock().unwrap();
+        mgr.sync(&data_dir);
         let proj_obj = {
             let store = store.lock().unwrap();
             store.find_project(&proj).cloned()
         }
         .ok_or_else(|| format!("未找到项目 \"{}\"", proj))?;
         let mut lines: Vec<String> = Vec::new();
-        let summary = orchestrate::stop_project(&mut mgr.lock().unwrap(), &data_dir, &proj_obj, |e| {
+        let summary = orchestrate::stop_project(&mut mgr, &data_dir, &proj_obj, |e| {
             lines.push(e.step.line());
             let _ = app.emit("proj://step", e.text());
         });
@@ -904,6 +924,66 @@ fn main() {
         .manage(app_state)
         .setup(|app| {
             build_tray(app)?;
+            // 本机 IPC 服务：CLI（尤其 AI 沙箱等受限终端）把 start/stop/restart
+            // 转交本 GUI 代执行——GUI spawn 的服务不受宿主 kill-on-close Job 影响，
+            // 且状态/日志天然在本进程内实时可见。监听 127.0.0.1 随机端口 +
+            // 数据目录内令牌文件双重限定
+            {
+                let st = app.state::<AppState>();
+                let dstore = st.store.clone();
+                let dmgr = st.manager.clone();
+                let ddir = st.data_dir.clone();
+                let ipc_dir = ddir.clone();
+                let dispatch = move |op: &str, key: &str| -> Result<String, String> {
+                    match op {
+                        "ping" => Ok(format!("pong v{}", env!("CARGO_PKG_VERSION"))),
+                        "start" | "stop" | "restart" => {
+                            let k = ServiceKey::parse(key)
+                                .ok_or_else(|| format!("服务地址格式应为 项目/服务，收到 \"{key}\""))?;
+                            // CLI 可能改过 config.json（svc add/edit），先从磁盘刷新
+                            dstore.lock().unwrap().data = Store::load(&ipc_dir).data;
+                            let mut mgr = dmgr.lock().unwrap();
+                            mgr.sync(&ipc_dir);
+                            match op {
+                                "stop" => mgr.stop(&ipc_dir, &k),
+                                _ => {
+                                    let store = dstore.lock().unwrap();
+                                    if op == "start" {
+                                        mgr.start(&store, &ipc_dir, &k)
+                                    } else {
+                                        mgr.restart(&store, &ipc_dir, &k)
+                                    }
+                                }
+                            }
+                        }
+                        "start-project" | "stop-project" => {
+                            dstore.lock().unwrap().data = Store::load(&ipc_dir).data;
+                            let mut mgr = dmgr.lock().unwrap();
+                            mgr.sync(&ipc_dir);
+                            let proj_obj = dstore
+                                .lock()
+                                .unwrap()
+                                .find_project(key)
+                                .cloned()
+                                .ok_or_else(|| format!("未找到项目 \"{key}\""))?;
+                            let mut lines: Vec<String> = Vec::new();
+                            if op == "start-project" {
+                                let r = orchestrate::start_project(&mut mgr, &ipc_dir, &proj_obj, |_| {});
+                                lines.push(r.unwrap_or_else(|s| s));
+                            } else {
+                                let summary =
+                                    orchestrate::stop_project(&mut mgr, &ipc_dir, &proj_obj, |e| lines.push(e.step.line()));
+                                lines.push(summary);
+                            }
+                            Ok(lines.join("\n"))
+                        }
+                        other => Err(format!("未知操作 \"{other}\"")),
+                    }
+                };
+                if let Err(e) = servicepilot::ipc::serve(&ddir, std::sync::Arc::new(dispatch)) {
+                    eprintln!("[ServicePilot] IPC 服务启动失败（CLI 将走本地直启）: {e}");
+                }
+            }
             // 恢复上次窗口位置/尺寸/最大化（多显示器失效时自动回退居中）
             if let Some(w) = app.get_webview_window("main") {
                 window_state::restore(&w, &app.state::<AppState>().data_dir);
