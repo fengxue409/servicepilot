@@ -57,12 +57,24 @@ struct Running {
     exited: Option<i32>,
 }
 
+/// 进程异常退出事件（poll 捕获到「仍在托管却已退出」即记录，供告警/status 展示；
+/// 仅存内存，重启工具后清零）。失败原因从 svc.log 惰性提取，见 extract_fail_reason
+#[derive(Clone, Debug)]
+pub struct CrashEvent {
+    pub key: ServiceKey,
+    pub pid: u32,
+    pub exit_code: Option<i32>,
+    pub at: DateTime<Local>,
+}
+
 pub struct Manager {
     running: HashMap<ServiceKey, Running>,
     /// 本端刚 stop 的服务（60 秒内）：persist 合并时跳过，防止「刚停的条目被
     /// 当成外来存活条目写回 state.json」——stop 的进程终止是异步的，pid 可能
     /// 短暂存活甚至被系统复用，仅靠 pid_alive 过滤不可靠
     recently_stopped: HashMap<ServiceKey, Instant>,
+    /// 最近 50 条异常退出事件（新在前）
+    crashes: Vec<CrashEvent>,
 }
 
 // ---------------- Windows Job Object（纯 Win32 调用，杀整棵进程树） ----------------
@@ -278,20 +290,41 @@ pub fn resolve_program(prog: &str) -> String {
 
 impl Manager {
     pub fn new() -> Manager {
-        Manager { running: HashMap::new(), recently_stopped: HashMap::new() }
+        Manager { running: HashMap::new(), recently_stopped: HashMap::new(), crashes: Vec::new() }
     }
 
-    /// 轮询所有子进程，捕获已退出的（非阻塞）
+    /// 轮询所有子进程，捕获已退出的（非阻塞）。
+    /// 仍在托管却检测到退出 = 异常退出（人为 stop 会先摘除条目，不会走到这里），
+    /// 记录 CrashEvent 供 GUI 告警与 CLI status 展示——不再静默消失（复盘 P1③）
     pub fn poll(&mut self) {
-        for r in self.running.values_mut() {
+        for (k, r) in self.running.iter_mut() {
             if r.exited.is_none() {
                 if let Some(child) = r.child.as_mut() {
                     if let Ok(Some(status)) = child.try_wait() {
                         r.exited = status.code();
+                        self.crashes.insert(0, CrashEvent {
+                            key: k.clone(),
+                            pid: r.pid,
+                            exit_code: r.exited,
+                            at: Local::now(),
+                        });
+                        if self.crashes.len() > 50 {
+                            self.crashes.truncate(50);
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// 崩溃事件（新在前）
+    pub fn crashes(&self) -> &[CrashEvent] {
+        &self.crashes
+    }
+
+    /// 某 key 最近一次崩溃事件
+    pub fn latest_crash(&self, key: &ServiceKey) -> Option<&CrashEvent> {
+        self.crashes.iter().find(|c| c.key == *key)
     }
 
     pub fn state_of(&mut self, key: &ServiceKey) -> Option<(RunState, Option<u32>, Option<DateTime<Local>>)> {
@@ -321,6 +354,16 @@ impl Manager {
 
     /// 启动服务：按 key 从 store 查配置后委托 start_cfg
     pub fn start(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
+        self.start_impl(store, data_dir, key, false)
+    }
+
+    /// 跳过启动前构建直接启动：AI/脚本先 `svc build` 自行编译好后，
+    /// 用本方法免构建拉起（或经 IPC op=start-nobuild 由 GUI 代执行），省去重复构建
+    pub fn start_skip_build(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
+        self.start_impl(store, data_dir, key, true)
+    }
+
+    fn start_impl(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey, skip_build: bool) -> Result<String, String> {
         let proj = store
             .find_project(&key.proj)
             .ok_or_else(|| format!("未找到项目 \"{}\"", key.proj))?;
@@ -330,12 +373,19 @@ impl Manager {
             .find(|s| s.id == key.svc)
             .cloned()
             .ok_or_else(|| format!("项目 {} 下未找到服务 \"{}\"", key.proj, key.svc))?;
-        self.start_cfg(&cfg, data_dir, key)
+        self.start_cfg_ex(&cfg, data_dir, key, skip_build)
     }
 
     /// 按给定配置启动服务（编排用：proj 已克隆，避免长时间持有 store 锁）。
     /// 配置了 build_command 时先同步执行构建，失败/超时则服务不启动。
     pub fn start_cfg(&mut self, cfg: &ServiceCfg, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
+        self.start_cfg_ex(cfg, data_dir, key, false)
+    }
+
+    /// 按给定配置启动服务（编排用：proj 已克隆，避免长时间持有 store 键）。
+    /// 配置了 build_command 时先同步执行构建，失败/超时则服务不启动；
+    /// skip_build=true 跳过构建（AI 已自行编译好的场景）。
+    pub fn start_cfg_ex(&mut self, cfg: &ServiceCfg, data_dir: &Path, key: &ServiceKey, skip_build: bool) -> Result<String, String> {
         self.poll();
         if let Some(r) = self.running.get(key) {
             if r.exited.is_none() {
@@ -370,7 +420,8 @@ impl Manager {
         }
         logsink::rotate_if_big(&log_file);
 
-        if !cfg.build_command.trim().is_empty() {
+        let built = !skip_build && !cfg.build_command.trim().is_empty();
+        if built {
             run_build(cfg, wd.as_deref(), &log_file)?;
         }
 
@@ -462,10 +513,16 @@ impl Manager {
         } else {
             "（宿主未开放 Job 逃逸，服务生命周期可能受宿主终端影响）".to_string()
         };
+        let skip_note = if skip_build && !cfg.build_command.trim().is_empty() {
+            "（已跳过启动前构建）"
+        } else {
+            ""
+        };
         let msg = format!(
-            "服务 {} 已启动 (PID {}){}，日志: {}",
+            "服务 {} 已启动 (PID {}){}{}，日志: {}",
             key.display(),
             pid,
+            skip_note,
             hint,
             log_file.display()
         );
@@ -566,6 +623,15 @@ impl Manager {
     }
 
     pub fn restart(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
+        self.restart_impl(store, data_dir, key, false)
+    }
+
+    /// 跳过启动前构建直接重启（AI/脚本自行编译好后免构建拉起新版）
+    pub fn restart_skip_build(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
+        self.restart_impl(store, data_dir, key, true)
+    }
+
+    fn restart_impl(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey, skip_build: bool) -> Result<String, String> {
         self.poll();
         if let Some(r) = self.running.get(key) {
             if r.exited.is_none() {
@@ -577,7 +643,7 @@ impl Manager {
         // restart 若后续 start 失败，本 key 保持「已停」语义：同样进 recently_stopped，
         // 防止 persist 把旧 state.json 条目（pid 已换）合并回来
         self.recently_stopped.insert(key.clone(), Instant::now());
-        self.start(store, data_dir, key)
+        self.start_impl(store, data_dir, key, skip_build)
     }
 
     /// 「退出时终止所有服务」武装：创建 kill-on-close Job，把 GUI 自身与当前
@@ -819,7 +885,122 @@ fn append_log_line(log_file: &Path, line: &str) {
 /// 调用方据此不启动服务。成功返回耗时秒数。
 /// 设计为自由函数：CLI/GUI/一键启动共用 start_cfg 单点生效；不挂 Job Object
 ///（同步等待、随构建结束回收，工具进程退出最多遗留一个孤儿构建进程）。
+// ---------------- 构建互斥（2026-10-29 复盘 P0 根治） ----------------
+
+pub fn build_lock_path(data_dir: &Path, key: &ServiceKey) -> PathBuf {
+    data_dir
+        .join("logs")
+        .join(&key.proj)
+        .join(&key.svc)
+        .join("build.lock")
+}
+
+/// 构建锁 RAII：Drop 时删除锁文件；跨进程互斥（锁文件记录持锁 PID）
+#[derive(Debug)]
+pub struct BuildLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for BuildLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 在指定路径获取互斥锁（已存在且持锁进程存活 → 拒绝；进程已死 → 陈旧锁接管）。
+/// 防两类竞态：①本工具内并发触发同一服务的构建；②与运行中服务（devtools）交错
+pub fn acquire_lock_at(path: PathBuf) -> Result<BuildLockGuard, String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if path.exists() {
+        let info = std::fs::read_to_string(&path).unwrap_or_default();
+        let holder = info.lines().find_map(|l| {
+            l.strip_prefix("pid=").and_then(|v| v.trim().parse::<u32>().ok())
+        });
+        let alive = holder.map(win_job::pid_alive).unwrap_or(false);
+        if alive {
+            let started = info
+                .lines()
+                .find_map(|l| l.strip_prefix("started="))
+                .unwrap_or("时间未知");
+            return Err(format!(
+                "已有构建在进行（持有者 PID {}，开始于 {started}）。等其完成或失败后重试；若确认已无构建在跑（如残留自崩溃进程），可删除锁文件 {}",
+                holder.unwrap_or(0),
+                path.display()
+            ));
+        }
+        // 陈旧锁：接管（下方覆盖写入）
+    }
+    let content = format!(
+        "pid={}\nstarted={}\n",
+        std::process::id(),
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    );
+    std::fs::write(&path, content).map_err(|e| format!("写构建锁失败 {}: {}", path.display(), e))?;
+    Ok(BuildLockGuard { path })
+}
+
+/// 从服务日志提取「上次启动失败原因」：定位最后一条 Application run failed，
+/// 取其后的第一条 Caused by: 单行摘要（复盘 P1③：status 不反映上次为何起不来）。
+/// 日志含 NUL 字节（Windows 管道残留），先清洗再匹配
+pub fn extract_fail_reason(log_file: &Path) -> Option<String> {
+    let data = std::fs::read(log_file).ok()?;
+    if data.is_empty() {
+        return None;
+    }
+    let tail_start = data.len().saturating_sub(256 * 1024);
+    let text = String::from_utf8_lossy(&data[tail_start..]).replace('\0', "");
+    let failed_idx = text.rfind("Application run failed")?;
+    let caused = text[failed_idx..]
+        .lines()
+        .find(|l| l.contains("Caused by:"))?
+        .trim()
+        .to_string();
+    let body: String = caused.split("Caused by:").nth(1).unwrap_or(&caused).trim().to_string();
+    if body.chars().count() > 200 {
+        Some(format!("{}…", body.chars().take(200).collect::<String>()))
+    } else if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+/// 检测已有 Maven 进程（外部 mvn clean 与运行中服务 devtools 的竞态曾致后端
+/// 连续 8 次启动失败后退出，2026-10-29 P0）：发现即拒绝并给出可行动提示
+#[cfg(windows)]
+fn detect_running_maven() -> Option<String> {
+    let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output().ok()?;
+    let mut hits = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        // CSV 行: "映像名","PID",...
+        if line.to_lowercase().starts_with("\"mvn") {
+            let f: Vec<&str> = line.split("\",\"").collect();
+            if f.len() >= 2 {
+                hits.push(format!("{}(PID {})", f[0].trim_matches('"'), f[1].trim_matches('"')));
+            }
+        }
+    }
+    if hits.is_empty() { None } else { Some(hits.join(", ")) }
+}
+
+#[cfg(not(windows))]
+fn detect_running_maven() -> Option<String> {
+    None
+}
+
 pub fn run_build(cfg: &ServiceCfg, wd: Option<&Path>, log_file: &Path) -> Result<u64, String> {
+    // 构建互斥：锁 = <日志目录>/build.lock（日志目录按服务隔离，锁粒度即服务）。
+    // RAII 保证失败/超时/提前返回都会释放；签名保持不变，调用方零改动
+    let _lock = acquire_lock_at(log_file.with_file_name("build.lock"))?;
+    // 外部 Maven 竞态防护：已有人在跑 mvn（尤其全量 clean package）时，
+    // 再叠加构建/启动只会拉长与运行中服务 devtools 的竞态窗口
+    if let Some(hits) = detect_running_maven() {
+        return Err(format!(
+            "检测到已有 Maven 进程在运行（{hits}）。为避免「边跑边 clean」与 devtools 产生类丢失竞态，已取消本次构建：可等其完成后再试，或用 start/restart --no-build 直接启动"
+        ));
+    }
     let command = cfg.build_command.trim();
     let parts = util::split_command(command);
     if parts.is_empty() {
@@ -1132,7 +1313,6 @@ mod build_tests {
 #[cfg(test)]
 mod sync_tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sp-sync-{}-{}", tag, std::process::id()));
@@ -1246,5 +1426,62 @@ mod sync_tests {
         // _running 字段访问兜底（BTreeMap 引用防 unused 警告）
         let _ = mgr.running.keys().count();
         fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod build_lock_tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sp-lock-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 持锁期间第二次获取必须被拒；释放后可再取（RAII 释放）
+    #[test]
+    fn lock_blocks_until_released() {
+        let path = tmp_dir("blk").join("build.lock");
+        let g1 = acquire_lock_at(path.clone()).expect("首次获取");
+        let e = acquire_lock_at(path.clone()).unwrap_err();
+        assert!(e.contains("已有构建在进行"), "拒绝消息应可识别: {e}");
+        drop(g1);
+        let g2 = acquire_lock_at(path.clone()).expect("释放后应可再取");
+        drop(g2);
+        assert!(!path.exists(), "锁释放后文件应删除");
+    }
+
+    /// 持锁进程已死 → 陈旧锁自动接管（不永久卡死）
+    #[test]
+    fn lock_stale_takeover() {
+        let path = tmp_dir("stale").join("build.lock");
+        fs::write(&path, "pid=4294967294\nstarted=2000-01-01 00:00:00\n").unwrap();
+        let g = acquire_lock_at(path.clone()).expect("死进程持锁应接管");
+        let info = fs::read_to_string(&path).unwrap();
+        assert!(info.contains(&format!("pid={}", std::process::id())), "应写入新持有者: {info}");
+        drop(g);
+    }
+
+    /// 失败原因提取：Application run failed 后第一条 Caused by；NUL 字节清洗；无匹配返 None
+    #[test]
+    fn extract_fail_reason_works() {
+        let dir = tmp_dir("reason");
+        let log = dir.join("svc.log");
+        fs::write(
+            &log,
+            "2026-10-29 15:19:01 \0 ERROR Application run failed\r\n\0org.springframework.beans.factory.BeanCreationException: ...\r\nCaused by: org.apache.ibatis.binding.BindingException: Invalid bound statement CollectAuditLogDO\r\n\tat ...\r\n",
+        )
+        .unwrap();
+        let r = extract_fail_reason(&log).expect("应提取到 Caused by");
+        assert!(r.contains("BindingException"), "应取 Caused by 正文: {r}");
+        assert!(!r.contains("\0"), "不应含 NUL");
+
+        let empty = dir.join("none.log");
+        fs::write(&empty, "plain log without failure").unwrap();
+        assert!(extract_fail_reason(&empty).is_none(), "无失败应返 None");
+        assert!(extract_fail_reason(&dir.join("missing.log")).is_none(), "日志缺失应返 None");
     }
 }

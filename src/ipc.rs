@@ -76,7 +76,8 @@ pub fn gui_alive(data_dir: &Path) -> bool {
 }
 
 /// 转发操作给 GUI。Ok(msg) = GUI 已执行；Err(transport) = GUI 不在位，调用方
-/// 可走本地直启兜底。op：ping / start / stop / restart / start-project / stop-project。
+/// 可走本地直启兜底。op：ping / start / stop / restart / start-nobuild /
+/// restart-nobuild（--no-build 免启动前构建）/ start-project / stop-project。
 /// 执行耗时（含启动前构建、一键编排的端口等待）可能达分钟级，读响应不设超时上限
 /// ——连接由 GUI 在处理完后主动关闭。
 pub fn request_raw(data_dir: &Path, op: &str, key: &str, connect_timeout: Option<Duration>) -> Result<IpcResponse, String> {

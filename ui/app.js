@@ -499,6 +499,8 @@ function applySvcMenuState(running) {
   set("start", running);
   set("stop", !running);
   set("restart", !running);
+  set("start-nobuild", running);
+  set("restart-nobuild", !running);
   set("del", running);
   // 排序边界：同项目第一个禁「上移」、最后一个禁「下移」
   const key = menuSvcKey;
@@ -530,6 +532,9 @@ function svcMenuAct(act, key) {
   if (act === "start") return doAction("svc_start", "启动", key);
   if (act === "stop") return doAction("svc_stop", "停止", key);
   if (act === "restart") return doAction("svc_restart", "重启", key);
+  // 免构建入口：编译产物已就位（AI/脚本先 svc build）时省去启动前构建
+  if (act === "start-nobuild") return doAction("svc_start_nobuild", "仅启动", key);
+  if (act === "restart-nobuild") return doAction("svc_restart_nobuild", "仅重启", key);
   if (act === "mvup" || act === "mvdown") return moveServiceFlow(key, act === "mvup" ? "up" : "down");
   if (act === "edit") return editServiceFlow(key);
   if (act === "clone") return cloneServiceFlow(key);
@@ -792,7 +797,10 @@ function renderTopbar() {
   // 状态挂 state.busy（渲染每 1.2s 重建 DOM，改 class 会被冲掉），doAction finally 复位
   if (state.busy) {
     for (const id of ["tb-start", "tb-stop", "tb-restart"]) $(id).disabled = true;
-    const b = $({ svc_start: "tb-start", svc_stop: "tb-stop", svc_restart: "tb-restart" }[state.busy.cmd]);
+    const b = $({
+      svc_start: "tb-start", svc_stop: "tb-stop", svc_restart: "tb-restart",
+      svc_start_nobuild: "tb-start", svc_restart_nobuild: "tb-restart",
+    }[state.busy.cmd]);
     if (b && state.busy.key === key) {
       b.classList.add("loading");
       b.textContent = `${state.busy.label}中…`;
@@ -853,6 +861,18 @@ async function refresh() {
     const ov = await invoke("overview");
     state.projects = ov.projects;
     state.rows = ov.services;
+    // 崩溃告警：manager 检测到托管中进程异常退出即上报（人为 stop 不产生事件）。
+    // 按 key@时间去重——轮询每 1.2s 一次，同一事件只提示一次
+    if (ov.crashes?.length) {
+      if (!state.seenCrashes) state.seenCrashes = new Set();
+      for (const c of ov.crashes) {
+        const id = `${c.key}@${c.at}`;
+        if (!state.seenCrashes.has(id)) {
+          state.seenCrashes.add(id);
+          toast(`服务 ${c.key} 异常退出（PID ${c.pid}）${c.reason ? "：" + c.reason : ""}`, true);
+        }
+      }
+    }
     // 正在查看的项目首页：项目被删除时回退到服务视图
     if (state.view === "project" && !state.projects.some((p) => p.id === state.projectHome)) {
       const first = state.rows[0];

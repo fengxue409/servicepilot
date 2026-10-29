@@ -37,7 +37,8 @@ ServicePilot 命令一览
         编辑服务配置；省略的字段保留原值；--port 0 / --deps \"\" / --build \"\"
         等传空值即清除该项；运行中的服务编辑后重启才生效
   svc build <项目>/<服务> | <项目>  只执行启动前构建（不启动服务），
-        输出进服务日志；用于编译验证或提前产出部署物
+        输出进服务日志；用于编译验证或提前产出部署物。
+        运行中服务拒绝构建（devtools 边跑边 clean 竞态）；同服务并发构建互斥
   svc clone <项目> <id> [新id]       克隆服务（命令/目录/环境/端口/依赖全保留）
   svc rm <项目> <id>                 删除服务
   svc show <项目> <id>               查看服务配置
@@ -49,12 +50,15 @@ ServicePilot 命令一览
   ports kill-pid <PID> [--yes]       按 PID 强制结束进程（--yes 跳过确认）
 运行控制（服务均为后台守护式：启动后 CLI 立即返回，终端不被占用；
 CLI 与 GUI 共享运行状态，任一侧启动的服务在另一侧可见可停）
-  start  <项目>/<服务> | <项目> | --all [--wait <秒>]
+  start  <项目>/<服务> | <项目> | --all [--wait <秒>] [--no-build]
         启动；<项目> = 一键启动（按依赖顺序启动 + 端口就绪等待，任一失败自动
-        回滚本次已启动的服务）；单服务加 --wait <秒> 则轮询端口就绪后才返回
+        回滚本次已启动的服务）；单服务加 --wait <秒> 则轮询端口就绪后才返回；
+        --no-build 跳过启动前构建（仅单服务；先 svc build 自行编译后免构建拉起）
   stop   <项目>/<服务> | <项目> | --all   停止（<项目> 按依赖逆序停止）
-  restart <项目>/<服务> | <项目> | --all  重启
-  status | list                       服务状态总览（STATE/PID/运行时长）
+  restart <项目>/<服务> | <项目> | --all [--no-build]
+        重启（--no-build 跳过启动前构建，仅单服务）
+  status | list                       服务状态总览（STATE/PID/运行时长；
+                                      异常退出的服务附带失败原因摘要）
 工作空间与版本控制
   ws bind <项目> <目录>               绑定工作空间（本地工作目录）
   ws unbind <项目>                    解除绑定
@@ -650,6 +654,16 @@ pub fn svc_build(ctx: &mut Ctx, args: &[String]) {
             skipped += 1;
             continue;
         }
+        // devtools 冲突规避：运行中服务的类文件正被 JVM 热加载，此时 clean/覆盖
+        // 会让上下文刷新落在「类已删、未编完」的窗口 → 启动失败（2026-10-29 P0）
+        if matches!(ctx.manager.state_of(&key), Some((RunState::Running, _, _))) {
+            err_prefix(&format!(
+                "{}: 服务正在运行，拒绝构建——运行中 clean 会触发 devtools 类丢失竞态。请先 stop，或用 restart（先停后构建再启动）",
+                key.display()
+            ));
+            failed += 1;
+            continue;
+        }
         // 工作目录解析与 start_cfg 一致：服务目录优先，不存在先拦截
         let wd = if !cfg.workdir.trim().is_empty() {
             let wd = PathBuf::from(cfg.workdir.trim());
@@ -1044,7 +1058,7 @@ pub fn resolve_keys(ctx: &mut Ctx, spec: &str) -> Result<Vec<ServiceKey>, String
     }
 }
 
-fn run_action(ctx: &mut Ctx, spec: &str, action: &str) {
+fn run_action(ctx: &mut Ctx, spec: &str, action: &str, skip_build: bool) {
     let keys = match resolve_keys(ctx, spec) {
         Ok(k) => k,
         Err(e) => {
@@ -1052,19 +1066,27 @@ fn run_action(ctx: &mut Ctx, spec: &str, action: &str) {
             return;
         }
     };
+    // skip_build 时改用 -nobuild 后缀 op，GUI dispatch 据此走免构建通路
+    let op = if skip_build && action != "stop" {
+        format!("{action}-nobuild")
+    } else {
+        action.to_string()
+    };
     for key in keys {
         // 优先转交 GUI 守护进程执行：GUI（用户启动，不受限终端 Job 约束）spawn
         // 的服务才能脱离 AI 沙箱等受限终端存活；GUI 未在位才本地直启
-        match ipc::try_forward(&ctx.data_dir, action, &key.display()) {
+        match ipc::try_forward(&ctx.data_dir, &op, &key.display()) {
             Some(r) => match r {
                 Ok(msg) => ok_prefix(&format!("[GUI 代执行] {msg}")),
                 Err(e) => err_prefix(&format!("{}: {}", key.display(), e)),
             },
             None => {
-                let r = match action {
-                    "start" => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
-                    "stop" => ctx.manager.stop(&ctx.data_dir, &key),
-                    "restart" => ctx.manager.restart(&ctx.store, &ctx.data_dir, &key),
+                let r = match (action, skip_build) {
+                    ("start", false) => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
+                    ("start", true) => ctx.manager.start_skip_build(&ctx.store, &ctx.data_dir, &key),
+                    ("stop", _) => ctx.manager.stop(&ctx.data_dir, &key),
+                    ("restart", false) => ctx.manager.restart(&ctx.store, &ctx.data_dir, &key),
+                    ("restart", true) => ctx.manager.restart_skip_build(&ctx.store, &ctx.data_dir, &key),
                     _ => Ok(String::new()),
                 };
                 match r {
@@ -1299,7 +1321,9 @@ pub fn vcs_status_cmd(ctx: &mut Ctx, args: &[String]) {
 
 pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
     // --wait <秒>：单服务启动后轮询端口就绪再返回（AI/脚本拿确定性信号，避免盲等）
+    // --no-build：跳过启动前构建（仅单服务；先 svc build 自行编译好再免构建拉起）
     let mut wait_secs: Option<u64> = None;
+    let mut no_build = false;
     let mut rest: Vec<String> = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -1314,6 +1338,10 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
                     return;
                 }
             },
+            "--no-build" => {
+                no_build = true;
+                i += 1;
+            }
             s => {
                 rest.push(s.to_string());
                 i += 1;
@@ -1354,12 +1382,16 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
     // 项目级（含前缀匹配）→ 一键启动编排（本身就带端口就绪等待，--wait 无意义）；否则按单个服务启动
     match ctx.store.resolve_project(spec) {
         Ok(p) => {
+            if no_build {
+                err_prefix("--no-build 仅支持单服务（start <项目>/<服务>）；一键启动始终执行启动前构建");
+                return;
+            }
             let pid = p.id.clone();
             let _ = orchestrate_start(ctx, &pid);
         }
         Err(_) => {
             if wait_secs.is_none() {
-                run_action(ctx, spec, "start");
+                run_action(ctx, spec, "start", no_build);
                 return;
             }
             // --wait 路径：需要唯一定位到单服务并取到端口配置
@@ -1385,10 +1417,17 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
                 .and_then(|p| p.services.iter().find(|s| s.id == key.svc))
                 .and_then(|s| s.port);
             // 优先 GUI 守护进程代启；GUI 不在位才本地直启
-            let r = match ipc::try_forward(&ctx.data_dir, "start", &key.display()) {
+            let fwd_op = if no_build { "start-nobuild" } else { "start" };
+            let r = match ipc::try_forward(&ctx.data_dir, fwd_op, &key.display()) {
                 Some(Ok(msg)) => Ok(format!("[GUI 代执行] {msg}")),
                 Some(Err(e)) => Err(e),
-                None => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
+                None => {
+                    if no_build {
+                        ctx.manager.start_skip_build(&ctx.store, &ctx.data_dir, &key)
+                    } else {
+                        ctx.manager.start(&ctx.store, &ctx.data_dir, &key)
+                    }
+                }
             };
             match r {
                 Ok(msg) => {
@@ -1459,16 +1498,31 @@ pub fn cmd_stop(ctx: &mut Ctx, args: &[String]) {
             let pid = p.id.clone();
             orchestrate_stop(ctx, &pid);
         }
-        Err(_) => run_action(ctx, spec, "stop"),
+        Err(_) => run_action(ctx, spec, "stop", false),
     }
 }
 
 pub fn cmd_restart(ctx: &mut Ctx, args: &[String]) {
+    // --no-build：跳过启动前构建（仅单服务；先 svc build 自行编译好再免构建重启）
+    let mut no_build = false;
+    let mut rest: Vec<String> = vec![];
+    for a in args {
+        if a == "--no-build" {
+            no_build = true;
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let args = rest;
     let Some(spec) = args.first() else {
-        err_prefix("用法: restart <项目>/<服务> | <项目> | --all");
+        err_prefix("用法: restart <项目>/<服务> | <项目> | --all [--no-build]");
         return;
     };
     if spec == "--all" {
+        if no_build {
+            err_prefix("--no-build 仅支持单服务（restart <项目>/<服务>）");
+            return;
+        }
         let keys: Vec<ServiceKey> = ctx
             .store
             .data
@@ -1484,7 +1538,8 @@ pub fn cmd_restart(ctx: &mut Ctx, args: &[String]) {
         }
         return;
     }
-    run_action(ctx, spec, "restart");
+    // 项目级一键重启不存在（restart <项目> 走 resolve_keys 单服务定位）；
+    run_action(ctx, spec, "restart", no_build);
 }
 
 /// 状态总览表（无服务的项目也要列出，否则「添加了项目却看不到」）
@@ -1538,6 +1593,42 @@ pub fn cmd_status(ctx: &mut Ctx) {
         return;
     }
     util::print_table(&rows[1..], &[14, 14, 18, 7, 8, 12, 24]);
+
+    // 崩溃感知：EXITED 行附带「上次为何起不来」单行摘要（从 svc.log 提取），
+    // 配合 GUI 告警，服务静默退出不再只能翻日志发现（复盘 P1③）
+    let mut printed = false;
+    for p in &ctx.store.data.projects {
+        for s in &p.services {
+            let key = ServiceKey::new(&p.id, &s.id);
+            if !matches!(ctx.manager.state_of(&key), Some((RunState::Exited(_), _, _))) {
+                continue;
+            }
+            let crash = ctx.manager.latest_crash(&key);
+            let log_file = Manager::log_path(&ctx.data_dir, &key);
+            let reason = servicepilot::manager::extract_fail_reason(&log_file);
+            if crash.is_none() && reason.is_none() {
+                continue;
+            }
+            if !printed {
+                println!();
+                printed = true;
+            }
+            let head = match crash {
+                Some(c) => format!(
+                    "{} 上次异常退出（PID {}，退出码 {}，{}）",
+                    key.display(),
+                    c.pid,
+                    c.exit_code.map(|x| x.to_string()).unwrap_or_else(|| "未知".into()),
+                    c.at.format("%H:%M:%S")
+                ),
+                None => format!("{} 上次异常退出", key.display()),
+            };
+            println!("{}⚠ {}{}", YELLOW, head, RESET);
+            if let Some(r) = reason {
+                println!("{}  └ {}{}", YELLOW, r, RESET);
+            }
+        }
+    }
 }
 
 // ---------------- 日志 ----------------

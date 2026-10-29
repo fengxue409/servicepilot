@@ -132,6 +132,33 @@ cd src-tauri && cargo build --release  # 产物: src-tauri/target/release/servic
 "F:/mytools/ServicePilot/ServicePilot.exe" stop  TTV3/backend-dev            # 停止
 ```
 
+AI/脚本自行控制编译的场景：先 `svc build` 只编译不启动，再 `--no-build` 免构建拉起/重启，
+省去启动路径里的重复构建：
+
+```bash
+"F:/mytools/ServicePilot/ServicePilot.exe" svc build TTV3/backend-dev                       # 只编译
+"F:/mytools/ServicePilot/ServicePilot.exe" restart TTV3/backend-dev --no-build              # 免构建重启
+"F:/mytools/ServicePilot/ServicePilot.exe" start  TTV3/backend-dev --no-build --wait 60     # 免构建启动+等就绪
+```
+
+### 构建互斥与 devtools 冲突规避（v1.0.8 起）
+
+- **构建锁**：同服务的构建（启动钩子/`svc build`）互斥——进行中再触发会拒绝并提示
+  持有者 PID 与开始时间；持锁进程已死（残留锁）自动接管，不会永久卡死。
+- **Maven 竞态防护**：检测到系统里已有 `mvn` 进程在跑时取消本次构建（外部全量
+  `mvn clean package` 与运行中服务的 spring-boot-devtools 相互作用，曾导致
+  「类已被 clean 删除、尚未编完」窗口内反复重启失败直至进程退出）。
+- **运行中服务拒绝构建**：`svc build` 对 RUNNING 的服务直接拒绝（提示先 stop
+  或用 restart）。GUI 的启动/重启带构建钩子时本来就先停后建，不受影响。
+- **GUI 免构建入口**：服务右键菜单新增「仅启动（跳过构建）/仅重启（跳过构建）」，
+  与 CLI `--no-build` 同通路。
+
+### 崩溃感知（v1.0.8 起）
+
+- 服务进程**异常退出**（非人为停止）时 GUI 立即弹出错误告警（含 PID 与失败原因），
+  不再静默消失；`status` 对异常退出的服务输出「上次为何起不来」单行摘要
+  （从 svc.log 提取 `Application run failed` 后第一条 `Caused by:`）。
+
 ## 四、数据目录
 
 配置与日志集中存放（目录不存在会自动创建）：
@@ -185,7 +212,8 @@ ServicePilot> stop demo               # 一键停止（按依赖逆序）
         [--port <端口>] [--order <n>] [--deps <id,id,...>] [--wait <秒>]
         [--build <构建命令>] [--build-timeout <秒>] [--classpath <a;b;c>]
   svc edit <项目> <id> [字段...]          编辑服务配置（省略保留，传空清除）
-  svc build <项目>/<服务> | <项目>        只执行启动前构建（不启动服务）
+  svc build <项目>/<服务> | <项目>        只执行启动前构建（不启动服务；
+                                          运行中服务拒绝构建；同服务并发互斥）
   svc clone <项目> <id> [新id]            克隆服务（命令/目录/环境/端口/依赖全保留）
   svc rm <项目> <id>                      删除服务
   svc show <项目> <id>                    查看服务配置与状态
@@ -195,11 +223,13 @@ ServicePilot> stop demo               # 一键停止（按依赖逆序）
   ports kill-port <端口> [--yes]          清理占用指定端口的进程
   ports kill-pid <PID> [--yes]            按 PID 强制结束进程
 运行控制
-  start   <项目>/<服务> | <项目> | --all [--wait <秒>]
+  start   <项目>/<服务> | <项目> | --all [--wait <秒>] [--no-build]
                                           启动（<项目> = 一键启动编排，失败自动回滚；
-                                          单服务加 --wait 则轮询端口就绪后返回）
+                                          单服务加 --wait 则轮询端口就绪后返回；
+                                          --no-build 跳过启动前构建，仅单服务）
   stop    <项目>/<服务> | <项目> | --all  停止（<项目> = 依赖逆序一键停止）
-  restart <项目>/<服务> | <项目> | --all  重启
+  restart <项目>/<服务> | <项目> | --all [--no-build]
+                                          重启（--no-build 跳过启动前构建，仅单服务）
   status / list                           全部服务状态总览表（含 PORT 列）
 日志
   logs <项目>/<服务> [行数]               查看最近日志（默认 50 行；logs x/y 3 = 最近 3 行）

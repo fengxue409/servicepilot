@@ -79,6 +79,19 @@ struct OverviewDto {
     /// 全部项目（含暂无服务的——否则新项目在界面上不可见）
     projects: Vec<ProjectDto>,
     services: Vec<SvcRow>,
+    /// 最近异常退出事件（新在前，最多 20 条）：前端对新事件弹错误告警
+    crashes: Vec<CrashDto>,
+}
+
+#[derive(serde::Serialize)]
+struct CrashDto {
+    key: String,
+    pid: u32,
+    exit_code: Option<i32>,
+    /// 事件时间（RFC3339，前端以此去重）
+    at: String,
+    /// 从 svc.log 提取的失败原因单行摘要（可能为空）
+    reason: String,
 }
 
 fn key_of(s: &str) -> Result<ServiceKey, String> {
@@ -86,7 +99,7 @@ fn key_of(s: &str) -> Result<ServiceKey, String> {
 }
 
 /// 组装总览：项目列表 + 服务行（无服务的项目也要出现，修复「添加项目后界面上不可见」）
-fn build_overview(store: &Store, mgr: &mut Manager) -> OverviewDto {
+fn build_overview(store: &Store, mgr: &mut Manager, data_dir: &std::path::Path) -> OverviewDto {
     mgr.poll();
     let projects = store
         .data
@@ -135,7 +148,23 @@ fn build_overview(store: &Store, mgr: &mut Manager) -> OverviewDto {
             });
         }
     }
-    OverviewDto { projects, services }
+    let crashes = mgr
+        .crashes()
+        .iter()
+        .take(20)
+        .map(|c| {
+            let log_file = Manager::log_path(data_dir, &c.key);
+            let reason = servicepilot::manager::extract_fail_reason(&log_file).unwrap_or_default();
+            CrashDto {
+                key: c.key.display(),
+                pid: c.pid,
+                exit_code: c.exit_code,
+                at: c.at.to_rfc3339(),
+                reason,
+            }
+        })
+        .collect();
+    OverviewDto { projects, services, crashes }
 }
 
 /// 全量总览（项目 + 服务行含运行状态），前端每 1.2s 轮询。
@@ -153,7 +182,7 @@ async fn overview(state: tauri::State<'_, AppState>) -> Result<OverviewDto, Stri
         let mut mgr = mgr.lock().unwrap();
         // 与 state.json 同步：CLI 启动的服务最迟下个轮询周期出现在界面（可见可停）
         mgr.sync(&data_dir);
-        Ok(build_overview(&store, &mut mgr))
+        Ok(build_overview(&store, &mut mgr, &data_dir))
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -203,6 +232,41 @@ async fn svc_restart(state: tauri::State<'_, AppState>, key: String) -> Result<S
         mgr.sync(&data_dir);
         let store = store.lock().unwrap();
         mgr.restart(&store, &data_dir, &k)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 仅启动（跳过启动前构建）：AI/脚本已 `svc build` 自行编译好的场景，或构建钩子
+/// 是全量 clean package 时免 1 小时等待直接拉起
+#[tauri::command]
+async fn svc_start_nobuild(state: tauri::State<'_, AppState>, key: String) -> Result<String, String> {
+    let k = key_of(&key)?;
+    let store = state.store.clone();
+    let mgr = state.manager.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = mgr.lock().unwrap();
+        mgr.sync(&data_dir);
+        let store = store.lock().unwrap();
+        mgr.start_skip_build(&store, &data_dir, &k)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 仅重启（跳过启动前构建）：先停旧实例再免构建拉起（编译产物已就位时用）
+#[tauri::command]
+async fn svc_restart_nobuild(state: tauri::State<'_, AppState>, key: String) -> Result<String, String> {
+    let k = key_of(&key)?;
+    let store = state.store.clone();
+    let mgr = state.manager.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = mgr.lock().unwrap();
+        mgr.sync(&data_dir);
+        let store = store.lock().unwrap();
+        mgr.restart_skip_build(&store, &data_dir, &k)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -937,7 +1001,7 @@ fn main() {
                 let dispatch = move |op: &str, key: &str| -> Result<String, String> {
                     match op {
                         "ping" => Ok(format!("pong v{}", env!("CARGO_PKG_VERSION"))),
-                        "start" | "stop" | "restart" => {
+                        "start" | "stop" | "restart" | "start-nobuild" | "restart-nobuild" => {
                             let k = ServiceKey::parse(key)
                                 .ok_or_else(|| format!("服务地址格式应为 项目/服务，收到 \"{key}\""))?;
                             // CLI 可能改过 config.json（svc add/edit），先从磁盘刷新
@@ -948,10 +1012,12 @@ fn main() {
                                 "stop" => mgr.stop(&ipc_dir, &k),
                                 _ => {
                                     let store = dstore.lock().unwrap();
-                                    if op == "start" {
-                                        mgr.start(&store, &ipc_dir, &k)
-                                    } else {
-                                        mgr.restart(&store, &ipc_dir, &k)
+                                    match op {
+                                        "start" => mgr.start(&store, &ipc_dir, &k),
+                                        "restart" => mgr.restart(&store, &ipc_dir, &k),
+                                        // CLI --no-build：AI/脚本自行编译好后免构建拉起
+                                        "start-nobuild" => mgr.start_skip_build(&store, &ipc_dir, &k),
+                                        _ => mgr.restart_skip_build(&store, &ipc_dir, &k),
                                     }
                                 }
                             }
@@ -1026,6 +1092,8 @@ fn main() {
             svc_start,
             svc_stop,
             svc_restart,
+            svc_start_nobuild,
+            svc_restart_nobuild,
             read_log,
             add_project,
             edit_project,
@@ -1223,8 +1291,9 @@ mod tests {
             workdir: None,
         });
         let mut mgr = Manager::new();
-        let ov = build_overview(&store, &mut mgr);
+        let ov = build_overview(&store, &mut mgr, &std::env::temp_dir());
         assert_eq!(ov.projects.len(), 2, "空服务项目也必须出现在项目列表");
+        assert!(ov.crashes.is_empty(), "无崩溃时应返回空事件列表");
         assert!(ov.projects.iter().any(|p| p.id == "app1"));
         assert_eq!(ov.services.len(), 1, "只有 demo 项目的服务产生服务行");
         assert_eq!(ov.services[0].proj_id, "demo");

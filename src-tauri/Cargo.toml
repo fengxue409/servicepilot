@@ -1,6 +1,6 @@
 [package]
 name = "servicepilot-tauri"
-version = "1.0.6"
+version = "1.0.8"
 edition = "2021"
 description = "servicepilot 图形化管理台（Tauri + WebView2）"
 authors = ["fengxue409"]

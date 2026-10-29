@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "servicepilot"
-version = "1.0.6"
+version = "1.0.8"
 dependencies = [
  "chrono",
  "serde",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "servicepilot-tauri"
-version = "1.0.6"
+version = "1.0.8"
 dependencies = [
  "chrono",
  "serde",
