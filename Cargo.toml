@@ -1,6 +1,6 @@
 [package]
 name = "servicepilot"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 description = "轻量级项目管理与运维工具：多项目/多服务的启动、停止、重启与日志管理（CLI + GUI）"
 authors = ["fengxue409"]

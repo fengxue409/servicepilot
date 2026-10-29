@@ -31,6 +31,7 @@ const state = {
   logOffset: 0,
   treeSig: null,          // 侧栏树数据签名（未变化则跳过重建，防悬停闪烁）
   actionLock: false,
+  busy: null,          // svc 动作进行中 {cmd,key,label}（顶栏按钮 loading 态由渲染消费）
   settings: null,      // 后端 settings.json（auto_start/notify/close_to_tray/theme）
   phLogSt: new Map(),  // 项目首页每服务日志状态：key -> {count, lastWasProgress, offset}
 };
@@ -305,6 +306,7 @@ function treeSignature() {
     ph: state.projectHome,
     projects: state.projects.map((p) => [p.id, p.name, p.workdir || ""]),
     rows: state.rows.map((r) => [r.proj_id, r.id, r.state, r.exit_code == null ? "" : r.exit_code]),
+    pbusy: [...projBusyAct.entries()], // 一键启停进行中（loading 态渲染消费）
   });
 }
 
@@ -364,6 +366,15 @@ function renderTree() {
         e.stopPropagation();
         projMenuAct(act, p.id);
       });
+    }
+    // 一键启停进行中（含启动前构建，可能数分钟）：start/stop 禁用 + 触发者转 spinner，
+    // 防重复点击；状态挂 projLock/projBusyAct（已入树签名），轮询重建不丢、finally 统一复位
+    if (projLock.has(p.id)) {
+      const sBtn = head.querySelector('[data-act="start"]');
+      const tBtn = head.querySelector('[data-act="stop"]');
+      sBtn.disabled = true;
+      tBtn.disabled = true;
+      (projBusyAct.get(p.id) === "stop" ? tBtn : sBtn).classList.add("loading");
     }
     group.appendChild(head);
     if (items.length === 0) {
@@ -627,6 +638,10 @@ $("svc-menu").addEventListener("click", (e) => {
 async function doAction(cmd, label, key = state.selected) {
   if (!key || state.actionLock) return;
   state.actionLock = true;
+  // 按钮 loading 态挂 state.busy（顶栏每 1.2s 重建 DOM，直接改 class 会被冲掉）；
+  // 含启动前构建可能耗时数分钟——置灰 + spinner 防重复触发
+  state.busy = { cmd, key, label };
+  renderTopbar();
   try {
     const msg = await invoke(cmd, { key });
     toast(msg || `${label}成功`, false);
@@ -635,6 +650,8 @@ async function doAction(cmd, label, key = state.selected) {
     toast(`${label}失败: ${e}`, true);
   } finally {
     state.actionLock = false;
+    state.busy = null;
+    renderTopbar(); // 成功/失败/异常三路统一恢复按钮可用态
   }
 }
 function editServiceFlow(key) {
@@ -693,17 +710,21 @@ document.addEventListener("keydown", (e) => {
 
 // ---------------- 项目一键启动/停止 ----------------
 const projLock = new Set();
+const projBusyAct = new Map(); // pid -> "start"|"stop"（进行中的那个按钮转 spinner）
 async function projAction(pid, cmd) {
   if (projLock.has(pid)) return;
   projLock.add(pid);
+  // 按钮 loading 态挂 projBusyAct（已入树签名）；hover 按钮隐藏在悬停层里，
+  // 置位后立即重建侧栏保证状态可见；finally 统一复位（成功/失败/异常三路）
+  projBusyAct.set(pid, cmd === "proj_start" ? "start" : "stop");
+  renderTree();
   const label = cmd === "proj_start" ? "一键启动" : "一键停止";
-  toast(`${label} ${pid}：执行中（有端口就绪检测时可能需要数十秒）…`, false);
-  // 后端编排每步推送 proj://step，等待期实时更新提示
-  const unStep =
-    cmd === "proj_start"
-      ? await listen("proj://step", (ev) => toast(`${label} ${pid}：${ev.payload}`, false))
-      : null;
+  toast(`${label} ${pid}：执行中（有端口就绪检测/启动前构建时可能需要数分钟）…`, false);
+  let unStep = null;
   try {
+    // 后端编排每步推送 proj://step，等待期实时更新提示（listen 失败也不影响主流程）
+    if (cmd === "proj_start")
+      unStep = await listen("proj://step", (ev) => toast(`${label} ${pid}：${ev.payload}`, false));
     const out = await invoke(cmd, { proj: pid });
     toast(out.lines[out.lines.length - 1], !out.ok);
     await refresh();
@@ -712,6 +733,8 @@ async function projAction(pid, cmd) {
   } finally {
     if (unStep) unStep();
     projLock.delete(pid);
+    projBusyAct.delete(pid);
+    renderTree(); // 恢复按钮可用态（成功路径 refresh 已重建，此处兜底失败/异常路径）
   }
 }
 
@@ -765,6 +788,17 @@ function renderTopbar() {
   $("tb-edit").title = "编辑 (Ctrl+Alt+E)";
   $("tb-clone").title = "克隆为副本（命令/目录/环境/端口/依赖全保留）(Ctrl+Alt+C)";
   $("tb-del").title = "删除 (Ctrl+Alt+D)";
+  // 动作进行中（含启动前构建）：三键全禁用，触发键转 spinner + 「xx中…」。
+  // 状态挂 state.busy（渲染每 1.2s 重建 DOM，改 class 会被冲掉），doAction finally 复位
+  if (state.busy) {
+    for (const id of ["tb-start", "tb-stop", "tb-restart"]) $(id).disabled = true;
+    const b = $({ svc_start: "tb-start", svc_stop: "tb-stop", svc_restart: "tb-restart" }[state.busy.cmd]);
+    if (b && state.busy.key === key) {
+      b.classList.add("loading");
+      b.textContent = `${state.busy.label}中…`;
+      b.title = "执行中（含启动前构建，可能需要数分钟）…";
+    }
+  }
 
   $("tb-start").addEventListener("click", () => doAction("svc_start", "启动", key));
   $("tb-stop").addEventListener("click", () => doAction("svc_stop", "停止", key));
