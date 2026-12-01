@@ -1,10 +1,21 @@
 //! servicepilot Tauri 后端：把核心库（store/manager/logsink）暴露为 IPC 命令。
 //! 前端见 ../ui/（纯静态页面，经 window.__TAURI__.core.invoke 调用）。
 //! 托盘 / 关窗最小化 / 开机自启 / 主题 见 settings.rs 与 build_tray。
+//!
+//! 合并版单文件入口：本 exe 同时承载 CLI 与 GUI，按参数分流——
+//! 无参数 / `gui` = 图形管理台；`cli` = 交互式 REPL；其余参数 = 一次性 CLI 子命令。
+//! CLI 实现在核心库 lib::cli，与独立 CLI 构建（src/main.rs）共用同一代码路径。
+//!
+//! release 为 windows 子系统：双击/自启/更新接力零 CMD 窗口。CLI 模式由
+//! lib::cli::prepare_console 按需 AttachConsole 补齐标准句柄（bash/程序化调用
+//! 传入的管道句柄不受影响；PowerShell 终端输出可见；cmd 下不等待完成，脚本
+//! 取退出码请用 `start /wait /b`）。debug 构建仍为控制台子系统便于开发调试。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod gitbash;
 mod settings;
+mod term;
 mod updater;
 mod webview_watchdog;
 mod window_state;
@@ -12,7 +23,7 @@ mod window_state;
 use servicepilot::manager::{Manager, RunState, ServiceKey};
 use servicepilot::orchestrate;
 use servicepilot::store::{unique_clone_id, Project, ServiceCfg, Store};
-use servicepilot::{logsink, util};
+use servicepilot::{activity, logsink, util};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -29,14 +40,21 @@ struct AppState {
     store: Arc<Mutex<Store>>,
     manager: Arc<Mutex<Manager>>,
     settings: Arc<Mutex<Settings>>,
+    /// 终端会话集线器（多终端命令代理执行；输出收尾线程经同一把锁写历史）
+    term: Arc<Mutex<term::TermHub>>,
     /// 退出保护 Job 句柄（0 = 未武装）。kill-on-close：GUI 进程死亡即整树终止全部服务。
     exit_job: AtomicIsize,
     data_dir: PathBuf,
+    /// 上一次成功采集的总览快照：启动前构建/端口等待期间 Manager 锁被长持，
+    /// 轮询走「快照 + 进行中标记」回放，保证界面状态持续刷新（不阻塞、不跳变）
+    last_overview: Arc<Mutex<Option<OverviewDto>>>,
     /// 前端心跳（渲染进程挂死自愈看门狗的数据源）
     ui_alive: Arc<webview_watchdog::UiAlive>,
+    /// 反向代理引擎（独立 tokio 运行时；监听器配置随 store 保存，启停经 apply 对齐）
+    proxy: Arc<servicepilot::proxy::ProxyEngine>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct SvcRow {
     proj_id: String,
     proj_name: String,
@@ -57,15 +75,19 @@ struct SvcRow {
     build_command: String,
     build_timeout_secs: Option<u64>,
     classpath: Vec<String>,
+    /// 进行中阶段："" | "building"（启动前构建）| "starting"（启动中）。
+    /// 非空时前端把「启动」换成可用的「停止」——此时 state 仍是 stopped，
+    /// 进程尚未拉起，但任务必须能被终止
+    phase: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct LogChunk {
     offset: u64,
     lines: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct ProjectDto {
     id: String,
     name: String,
@@ -74,7 +96,7 @@ struct ProjectDto {
     workdir: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct OverviewDto {
     /// 全部项目（含暂无服务的——否则新项目在界面上不可见）
     projects: Vec<ProjectDto>,
@@ -83,7 +105,7 @@ struct OverviewDto {
     crashes: Vec<CrashDto>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Clone)]
 struct CrashDto {
     key: String,
     pid: u32,
@@ -96,6 +118,71 @@ struct CrashDto {
 
 fn key_of(s: &str) -> Result<ServiceKey, String> {
     ServiceKey::parse(s).ok_or_else(|| format!("服务地址格式应为 项目/服务，收到 \"{}\"", s))
+}
+
+/// 进行中阶段字符串（"" = 空闲）；前端据此渲染「构建中/启动中 + 可用的停止按钮」
+fn phase_str(key: &str) -> String {
+    activity::phase_of(key).map(|p| p.as_str().to_string()).unwrap_or_default()
+}
+
+/// 把进行中标记合并进总览行（快照回放与实时采集共用；先清空避免任务结束后残留）
+fn apply_activity(ov: &mut OverviewDto) {
+    let active = activity::snapshot();
+    for row in ov.services.iter_mut() {
+        row.phase.clear();
+    }
+    for (key, phase) in active {
+        if let Some(row) = ov
+            .services
+            .iter_mut()
+            .find(|r| format!("{}/{}", r.proj_id, r.id) == key)
+        {
+            row.phase = phase.as_str().to_string();
+        }
+    }
+}
+
+/// 无快照兜底：直接从磁盘配置构造（全部按已停止呈现，再叠加进行中标记）。
+/// 只读 config.json，不碰 store/manager 锁，构建期间同样安全
+fn overview_from_store(store: &Store) -> OverviewDto {
+    let projects = store
+        .data
+        .projects
+        .iter()
+        .map(|p| ProjectDto {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            remark: p.remark.clone(),
+            workdir: p.workdir.clone(),
+        })
+        .collect();
+    let mut services = Vec::new();
+    for p in &store.data.projects {
+        for s in &p.services {
+            services.push(SvcRow {
+                proj_id: p.id.clone(),
+                proj_name: p.name.clone(),
+                id: s.id.clone(),
+                name: s.name.clone(),
+                command: s.command.clone(),
+                workdir: s.workdir.clone(),
+                env: s.env.clone(),
+                state: "stopped".into(),
+                exit_code: None,
+                pid: None,
+                uptime: None,
+                port: s.port,
+                depends_on: s.depends_on.clone(),
+                order: s.order,
+                wait_secs: s.wait_secs,
+                build_command: s.build_command.clone(),
+                build_timeout_secs: s.build_timeout_secs,
+                classpath: s.classpath.clone(),
+                phase: String::new(),
+            });
+        }
+    }
+    OverviewDto { projects, services, crashes: Vec::new() }
 }
 
 /// 组装总览：项目列表 + 服务行（无服务的项目也要出现，修复「添加项目后界面上不可见」）
@@ -145,6 +232,7 @@ fn build_overview(store: &Store, mgr: &mut Manager, data_dir: &std::path::Path) 
                 build_command: s.build_command.clone(),
                 build_timeout_secs: s.build_timeout_secs,
                 classpath: s.classpath.clone(),
+                phase: phase_str(&key.display()),
             });
         }
     }
@@ -168,21 +256,35 @@ fn build_overview(store: &Store, mgr: &mut Manager, data_dir: &std::path::Path) 
 }
 
 /// 全量总览（项目 + 服务行含运行状态），前端每 1.2s 轮询。
-/// async + spawn_blocking：一键启动期间 manager 锁被长持，若此命令仍同步跑在
-/// 主线程，轮询会阻塞 UI 事件循环 ⇒ 窗口未响应（卡死根因之一）。
+/// **绝不等锁**：启动前构建/端口等待期间 Manager 锁被启动线程长持（可达数分钟），
+/// 阻塞等锁会让整个轮询卡死——界面进不了「构建中」，启动按钮也就永远停在可用态。
+/// 抢到锁走实时采集；抢不到则回放上次快照并叠加进行中标记，轮询始终即时返回。
+/// 锁序固定为 Manager → Store（与 svc_start 一致），避免两端交叉持有。
 #[tauri::command]
 async fn overview(state: tauri::State<'_, AppState>) -> Result<OverviewDto, String> {
     let store = state.store.clone();
     let mgr = state.manager.clone();
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // 配置也从磁盘刷新：CLI 的 svc add/edit 要实时反映到界面
+    let cache = state.last_overview.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<OverviewDto, String> {
+        let Ok(mut m) = mgr.try_lock() else {
+            let mut ov = match cache.lock().unwrap().clone() {
+                Some(o) => o,
+                None => overview_from_store(&Store::load(&data_dir)),
+            };
+            apply_activity(&mut ov);
+            return Ok(ov);
+        };
+        // 配置从磁盘刷新：CLI 的 svc add/edit 要实时反映到界面
         store.lock().unwrap().data = Store::load(&data_dir).data;
-        let store = store.lock().unwrap();
-        let mut mgr = mgr.lock().unwrap();
+        let s = store.lock().unwrap();
         // 与 state.json 同步：CLI 启动的服务最迟下个轮询周期出现在界面（可见可停）
-        mgr.sync(&data_dir);
-        Ok(build_overview(&store, &mut mgr, &data_dir))
+        m.sync(&data_dir);
+        let mut ov = build_overview(&s, &mut m, &data_dir);
+        drop(s);
+        apply_activity(&mut ov);
+        *cache.lock().unwrap() = Some(ov.clone());
+        Ok(ov)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -208,6 +310,11 @@ async fn svc_start(state: tauri::State<'_, AppState>, key: String) -> Result<Str
 #[tauri::command]
 async fn svc_stop(state: tauri::State<'_, AppState>, key: String) -> Result<String, String> {
     let k = key_of(&key)?;
+    // 进行中（启动前构建/启动中）时没有可停的进程条目，且 Manager 锁正被启动线程持有。
+    // 必须走取消通路：发取消信号 + 结束构建进程树，否则 stop 会一直等到构建结束。
+    if let Some(msg) = activity::cancel_if_active(&k.display()) {
+        return Ok(msg);
+    }
     let mgr = state.manager.clone();
     let data_dir = state.data_dir.clone();
     // stop 含 taskkill 逐级兜底，可能秒级耗时，同样不能占主线程
@@ -272,6 +379,59 @@ async fn svc_restart_nobuild(state: tauri::State<'_, AppState>, key: String) -> 
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
+/// 强制全量构建（忽略增量构建缓存）：怀疑缓存误判或产物被外部改动时用。
+/// 与 CLI `svc build --full` 同通路：运行中拒绝、同服务构建互斥、输出进服务日志；
+/// 期间登记「构建中」阶段供界面展示（可点「停止」终止）。
+#[tauri::command]
+async fn svc_build_full(state: tauri::State<'_, AppState>, key: String) -> Result<String, String> {
+    let k = key_of(&key)?;
+    let store = state.store.clone();
+    let mgr = state.manager.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut m = mgr.lock().unwrap();
+        m.sync(&data_dir);
+        let cfg = {
+            let store = store.lock().unwrap();
+            let proj = store
+                .find_project(&k.proj)
+                .ok_or_else(|| format!("未找到项目 \"{}\"", k.proj))?;
+            proj.services
+                .iter()
+                .find(|s| s.id == k.svc)
+                .cloned()
+                .ok_or_else(|| format!("项目 {} 下未找到服务 \"{}\"", k.proj, k.svc))?
+        };
+        if cfg.build_command.trim().is_empty() {
+            return Err("未配置构建命令（编辑服务设置构建命令）".into());
+        }
+        // devtools 冲突规避：与 CLI svc build 同规则
+        if matches!(m.state_of(&k), Some((RunState::Running, _, _))) {
+            return Err("服务正在运行，拒绝构建——请先停止，或用重启（先停后构建再启动）".into());
+        }
+        let wd = if !cfg.workdir.trim().is_empty() {
+            let wd = PathBuf::from(cfg.workdir.trim());
+            if !wd.is_dir() {
+                return Err(format!("工作目录不存在: {}", wd.display()));
+            }
+            Some(wd)
+        } else {
+            None
+        };
+        let log_file = Manager::log_path(&data_dir, &k);
+        if let Some(parent) = log_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _phase = activity::guard(&k.display(), activity::Phase::Building);
+        match servicepilot::manager::run_build_ex(&cfg, wd.as_deref(), &log_file, Some(&k), true) {
+            Ok(o) => Ok(format!("全量构建完成（耗时 {} 秒），日志: {}", o.secs, log_file.display())),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
 #[tauri::command]
 fn read_log(state: tauri::State<AppState>, key: String, offset: u64) -> Result<LogChunk, String> {
     let k = key_of(&key)?;
@@ -312,6 +472,7 @@ fn add_project(
         remark: remark.trim().to_string(),
         services: vec![],
         workdir: workdir.clone(),
+        proxy_listeners: Vec::new(),
     });
     store.save()?;
     drop(store);
@@ -499,16 +660,63 @@ fn delete_project(state: tauri::State<AppState>, id: String) -> Result<(), Strin
     store.save()
 }
 
-/// 编辑项目显示信息（名称/备注；id 不可变）
+/// 编辑项目（名称/备注/ID）。ID 变更时要求项目内无运行中服务（与删除一致），
+/// 日志目录 <data>/logs/<旧id> 随改迁移以保留历史。
 #[tauri::command]
-fn edit_project(state: tauri::State<AppState>, id: String, name: String, remark: String) -> Result<(), String> {
+fn edit_project(
+    state: tauri::State<AppState>,
+    id: String,
+    new_id: Option<String>,
+    name: String,
+    remark: String,
+) -> Result<(), String> {
+    let nid = new_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let rename = nid.as_deref().is_some_and(|n| n != id);
+    // 锁序与 delete_project 一致（mgr → store）；mgr 锁持有到函数结束，
+    // 运行中检查与落库之间不容插入 start
+    let mut mgr = state.manager.lock().unwrap();
+    mgr.poll();
+    if rename {
+        let n = nid.as_ref().unwrap();
+        if !util::valid_id(n) {
+            return Err("项目 ID 只能包含字母/数字/下划线/连字符，长度 1~64".into());
+        }
+        let store = state.store.lock().unwrap();
+        if store.find_project(n).is_some() {
+            return Err(format!("项目 \"{}\" 已存在", n));
+        }
+        let running: Vec<String> = store
+            .find_project(&id)
+            .ok_or_else(|| format!("未找到项目 \"{}\"", id))?
+            .services
+            .iter()
+            .map(|s| ServiceKey::new(&id, &s.id))
+            .filter(|k| matches!(mgr.state_of(k), Some((RunState::Running, _, _))))
+            .map(|k| k.display())
+            .collect();
+        if !running.is_empty() {
+            return Err(format!("项目有运行中的服务，先停止再修改 ID: {}", running.join(", ")));
+        }
+    }
     let mut store = state.store.lock().unwrap();
     {
         let p = store.find_project_mut(&id).ok_or_else(|| format!("未找到项目 \"{}\"", id))?;
-        p.name = if name.trim().is_empty() { id.clone() } else { name.trim().to_string() };
+        if rename {
+            p.id = nid.as_ref().unwrap().clone();
+        }
+        p.name = if name.trim().is_empty() { p.id.clone() } else { name.trim().to_string() };
         p.remark = remark.trim().to_string();
     }
-    store.save()
+    store.save()?;
+    if rename {
+        let old = state.data_dir.join("logs").join(&id);
+        let new = state.data_dir.join("logs").join(nid.unwrap());
+        // 迁移失败不阻断：历史日志留在旧目录，下次启动按新 id 重建
+        if old.is_dir() && !new.exists() {
+            let _ = std::fs::rename(&old, &new);
+        }
+    }
+    Ok(())
 }
 
 /// 克隆项目（含全部服务）：id 排除按 -copy 规则生成，名称加「副本」，运行态不复制。
@@ -904,6 +1112,167 @@ async fn vcs_commit(
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
+// ---------------- 终端会话（多终端命令代理执行） ----------------
+
+fn term_kind(kind: &str) -> Result<term::Kind, String> {
+    term::Kind::parse(kind)
+        .ok_or_else(|| "终端类型仅支持 cmd / powershell / bash / sh".into())
+}
+
+#[tauri::command]
+fn term_list(state: tauri::State<AppState>) -> Vec<term::SessionDto> {
+    state.term.lock().unwrap().list()
+}
+
+#[tauri::command]
+fn term_create(
+    state: tauri::State<AppState>,
+    name: String,
+    kind: String,
+    workdir: String,
+) -> Result<term::SessionDto, String> {
+    let k = term_kind(&kind)?;
+    state.term.lock().unwrap().create(&name, k, &workdir)
+}
+
+#[tauri::command]
+fn term_update(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    id: u64,
+    name: String,
+    kind: String,
+    workdir: String,
+) -> Result<term::SessionDto, String> {
+    let k = term_kind(&kind)?;
+    state.term.lock().unwrap().update(id, &name, k, &workdir, &app)
+}
+
+#[tauri::command]
+fn term_remove(state: tauri::State<AppState>, id: u64) -> Result<(), String> {
+    state.term.lock().unwrap().remove(id)
+}
+
+#[tauri::command]
+fn term_clear(state: tauri::State<AppState>, id: u64) -> Result<(), String> {
+    state.term.lock().unwrap().clear(id)
+}
+
+/// 增量回放历史（前端切换会话 / 看门狗重载后补齐；since=0 全量）
+#[tauri::command]
+fn term_read(state: tauri::State<AppState>, id: u64, since: u64) -> Result<term::ReadDto, String> {
+    state.term.lock().unwrap().read_since(id, since)
+}
+
+/// 提交命令：spawn 毫秒级，同步命令即可；输出经 term://line 事件流式推送
+#[tauri::command]
+fn term_submit(
+    state: tauri::State<AppState>,
+    app: tauri::AppHandle,
+    id: u64,
+    command: String,
+) -> Result<String, String> {
+    let hub = state.term.clone();
+    term::submit(&hub, id, &command, &app)
+}
+
+#[tauri::command]
+fn term_kill(state: tauri::State<AppState>, id: u64) -> Result<String, String> {
+    state.term.lock().unwrap().kill(id)
+}
+
+#[tauri::command]
+fn term_ctrl_c(state: tauri::State<AppState>, app: tauri::AppHandle, id: u64) -> Result<String, String> {
+    let msg = state.term.lock().unwrap().ctrl_c(id)?;
+    // 软中断看门狗：8s 后进程仍未退出（未被强杀）→ 推系统行提示升级手段，
+    // 避免进程忽略 Ctrl+C 时用户不知道还有「再次 Ctrl+C / ■ 中断」这个出口
+    let hub = state.term.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        if let Ok(mut h) = hub.lock() {
+            h.warn_stuck_interrupt(id, &app);
+        }
+    });
+    Ok(msg)
+}
+
+/// 供前端补全：列出会话工作目录下的下级条目。dirs_only=true（cd 类命令）仅目录；
+/// false（.\、ls/cp/mv 等路径上下文）目录与文件都列。片段以 \ / / 结尾时视为目录本身
+#[tauri::command]
+fn term_list_dirs(
+    state: tauri::State<AppState>,
+    id: u64,
+    frag: String,
+    dirs_only: bool,
+) -> Result<Vec<term::PathEntry>, String> {
+    state.term.lock().unwrap().list_children(id, &frag, dirs_only)
+}
+
+/// 切换会话管理员模式：开启后命令经 UAC 提权执行（执行中禁止切换）
+#[tauri::command]
+fn term_set_elevated(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: u64,
+    on: bool,
+) -> Result<term::SessionDto, String> {
+    state.term.lock().unwrap().set_elevated(id, on, &app)
+}
+
+#[tauri::command]
+fn term_open_project(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    pid: String,
+) -> Result<term::SessionDto, String> {
+    // 锁序：store / settings 各自短持锁取数据，term 锁最后取（避免 hub 长持锁阻塞服务管理）
+    let (proj_name, workdir) = {
+        let store = state.store.lock().unwrap();
+        let p = store
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == pid)
+            .ok_or_else(|| format!("未找到项目 {pid}（可能已被删除）"))?;
+        let wd = p
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        (p.name.clone(), wd)
+    };
+    let kind = {
+        let s = state.settings.lock().unwrap();
+        // 设置值非法时回 OS 默认（Windows=cmd / 其他=sh）
+        term::Kind::parse(s.term_default_kind.trim())
+            .or_else(|| term::Kind::parse(settings::term_kind_default()))
+            .unwrap_or(term::Kind::Cmd)
+    };
+    if workdir.is_empty() {
+        return Err(format!("项目「{proj_name}」未绑定工作空间，请先在项目设置中配置工作目录"));
+    }
+    let (dto, created) = state
+        .term
+        .lock()
+        .unwrap()
+        .open_for_project(&pid, &proj_name, kind, &workdir)?;
+    if created {
+        let lines = state.term.lock().unwrap().push_sys_lines(
+            dto.id,
+            &format!(
+                "[终端] 项目终端已就绪：{}（{}）",
+                proj_name,
+                kind.label()
+            ),
+        );
+        if !lines.is_empty() {
+            let _ = app.emit("term://line", term::LineEvent { sid: dto.id, lines });
+        }
+    }
+    Ok(dto)
+}
+
 /// 读取设置（前端启动时拉一次，之后用 set_settings 增量改）
 #[tauri::command]
 fn get_settings(state: tauri::State<AppState>) -> Settings {
@@ -922,6 +1291,11 @@ fn set_settings(
         s.theme = "dark".into();
     }
     s.log_font_size = settings::clamp_log_font_size(s.log_font_size);
+    s.term_default_kind = settings::norm_term_kind(&s.term_default_kind);
+    s.update_source = updater::norm_source(&s.update_source);
+    // Git Bash 手动路径：空白即清空（回到自动检测）。前端已先校验，此处只做归一，
+    // 不因路径当前无效而拒绝保存（用户可能先存路径再装 Git）；真正错误在启动 Bash 会话时报出
+    s.git_bash_path = s.git_bash_path.trim().trim_matches('"').trim().to_string();
     {
         let cur = state.settings.lock().unwrap();
         if cur.auto_start != s.auto_start {
@@ -934,6 +1308,8 @@ fn set_settings(
         }
     }
     s.save(&state.data_dir)?;
+    // 落盘成功后才让新路径生效，保存失败时内存态与磁盘保持一致
+    gitbash::set_manual(&s.git_bash_path);
     if let Some(w) = app.get_webview_window("main") {
         let t = if s.theme == "light" { tauri::Theme::Light } else { tauri::Theme::Dark };
         let _ = w.set_theme(Some(t));
@@ -942,15 +1318,80 @@ fn set_settings(
     Ok(s)
 }
 
+/// Git Bash 解析结果（设置界面展示：当前生效路径、来源、错误）
+#[derive(serde::Serialize)]
+struct GitBashInfo {
+    /// 手动配置值（空 = 未配置，走自动检测）
+    configured: String,
+    /// 当前生效的 bash 路径（None = 未找到，Bash 会话将回落 PATH 上的 bash）
+    path: Option<String>,
+    /// manual | auto | none
+    source: String,
+    /// 手动配置无效时的错误说明
+    error: Option<String>,
+}
+
+fn git_bash_info() -> GitBashInfo {
+    let r = gitbash::resolve();
+    GitBashInfo {
+        configured: r.configured,
+        path: r.path,
+        source: r.source.to_string(),
+        error: r.error,
+    }
+}
+
+/// 当前生效的 Git Bash（设置界面打开时拉取）
+#[tauri::command]
+fn term_git_bash_info() -> GitBashInfo {
+    git_bash_info()
+}
+
+/// 重新自动检测（忽略缓存）：返回检测到的路径，未找到为 None。
+/// 手动配置有效时检测结果不生效，但仍返回以便界面提示「系统实际装在哪」
+#[tauri::command]
+fn term_git_bash_detect() -> Option<String> {
+    gitbash::detect_fresh().map(|p| p.to_string_lossy().to_string())
+}
+
+/// 校验候选路径（不落库）：Ok = 规范化后的路径，Err = 具体原因
+#[tauri::command]
+fn term_git_bash_validate(path: String) -> Result<String, String> {
+    gitbash::validate(&path).map(|p| p.to_string_lossy().to_string())
+}
+
 fn main() {
+    // —— 合并入口分流：单文件同时承载 CLI 与 GUI ——
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()) {
+        // 无参数 / gui：图形管理台（release windows 子系统零窗口；
+        // debug 控制台构建下若控制台为本进程独享则隐藏）
+        None | Some("gui") | Some("--gui") => {
+            servicepilot::cli::hide_dedicated_console();
+        }
+        // cli：交互式 REPL（等价旧独立 CLI 的无参数行为）
+        Some("cli") | Some("--cli") => {
+            servicepilot::cli::run_interactive();
+            return;
+        }
+        // 其余参数：一次性 CLI 子命令（help/version/start/stop/redeploy/...），
+        // 参数处理与退出码与独立 CLI 完全一致
+        Some(_) => {
+            servicepilot::cli::run_oneshot(&args);
+            return;
+        }
+    }
+
+    // —— 以下为 GUI 路径（原 Tauri 启动流程） ——
     // 自更新重启接力：旧实例刚交换完 exe 拉起本进程，给它一拍时间完成退出
     //（托盘图标/退出清扫/端口释放），避免两代进程短暂并存争抢资源
     if std::env::var("SP_UPDATE_RELAUNCH").as_deref() == Ok("1") {
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
     // 上次自更新遗留的 *.exe.old（运行中的 exe 只能改名不能删除，这里收尾）
-    updater::clean_old_exe();
     let data_dir = util::data_dir();
+    // 清理上次替换遗留的 *.exe.old 与已完成使命的暂存目录（暂存版本比当前新则保留待替换）
+    updater::clean_old_exe(env!("CARGO_PKG_VERSION"), &data_dir.join("update"));
     let store = Store::load(&data_dir);
     if let Some(w) = &store.warning {
         eprintln!("[ServicePilot] {}", w);
@@ -959,6 +1400,8 @@ fn main() {
     if let Some(w) = sw {
         eprintln!("[ServicePilot] {}", w);
     }
+    // Git Bash 手动配置：启动即生效（空值表示自动检测）
+    gitbash::set_manual(&cfg.git_bash_path);
     let mut manager = Manager::new();
     for a in manager.reattach(&data_dir) {
         eprintln!("[ServicePilot] {}", a);
@@ -976,15 +1419,25 @@ fn main() {
     } else {
         0
     };
+    // 反向代理引擎：随启动对齐全部启用的监听器（独立 tokio 运行时线程）
+    let proxy_engine = Arc::new(servicepilot::proxy::ProxyEngine::start(&data_dir, proxy_snapshot(&store)));
     let app_state = AppState {
         store: Arc::new(Mutex::new(store)),
         manager: Arc::new(Mutex::new(manager)),
         settings: Arc::new(Mutex::new(cfg)),
+        term: Arc::new(Mutex::new(term::TermHub::new())),
         exit_job: AtomicIsize::new(exit_job),
         data_dir: data_dir.clone(),
+        last_overview: Arc::new(Mutex::new(None)),
         ui_alive: Arc::new(webview_watchdog::UiAlive::new()),
+        proxy: proxy_engine,
     };
     tauri::Builder::default()
+        // 单实例限制（必须最先注册）：重复启动时由已有实例唤起主窗口，新进程直接退出。
+        // 以应用 identifier（com.servicepilot.console）作互斥体名，进程退出内核自动释放
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
         .manage(app_state)
         .setup(|app| {
             build_tray(app)?;
@@ -1001,9 +1454,16 @@ fn main() {
                 let dispatch = move |op: &str, key: &str| -> Result<String, String> {
                     match op {
                         "ping" => Ok(format!("pong v{}", env!("CARGO_PKG_VERSION"))),
-                        "start" | "stop" | "restart" | "start-nobuild" | "restart-nobuild" => {
+                        "start" | "stop" | "restart" | "start-nobuild" | "restart-nobuild" | "start-full" | "restart-full" => {
                             let k = ServiceKey::parse(key)
                                 .ok_or_else(|| format!("服务地址格式应为 项目/服务，收到 \"{key}\""))?;
+                            // stop 遇到进行中的构建/启动：走取消通路（不等 Manager 锁），
+                            // 否则远端 CLI 的停止请求会被构建一直挂住
+                            if op == "stop" {
+                                if let Some(msg) = activity::cancel_if_active(&k.display()) {
+                                    return Ok(msg);
+                                }
+                            }
                             // CLI 可能改过 config.json（svc add/edit），先从磁盘刷新
                             dstore.lock().unwrap().data = Store::load(&ipc_dir).data;
                             let mut mgr = dmgr.lock().unwrap();
@@ -1017,6 +1477,9 @@ fn main() {
                                         "restart" => mgr.restart(&store, &ipc_dir, &k),
                                         // CLI --no-build：AI/脚本自行编译好后免构建拉起
                                         "start-nobuild" => mgr.start_skip_build(&store, &ipc_dir, &k),
+                                        // CLI --full-build：忽略增量构建缓存强制全量
+                                        "start-full" => mgr.start_full_build(&store, &ipc_dir, &k),
+                                        "restart-full" => mgr.restart_full_build(&store, &ipc_dir, &k),
                                         _ => mgr.restart_skip_build(&store, &ipc_dir, &k),
                                     }
                                 }
@@ -1050,7 +1513,7 @@ fn main() {
                     eprintln!("[ServicePilot] IPC 服务启动失败（CLI 将走本地直启）: {e}");
                 }
             }
-            // 恢复上次窗口位置/尺寸/最大化（多显示器失效时自动回退居中）
+            // 恢复上次窗口位置/模式/尺寸/所在屏幕（屏不可用或数据损坏时回退默认居中）
             if let Some(w) = app.get_webview_window("main") {
                 window_state::restore(&w, &app.state::<AppState>().data_dir);
             }
@@ -1094,6 +1557,7 @@ fn main() {
             svc_restart,
             svc_start_nobuild,
             svc_restart_nobuild,
+            svc_build_full,
             read_log,
             add_project,
             edit_project,
@@ -1123,11 +1587,38 @@ fn main() {
             ui_heartbeat,
             app_version,
             check_update,
-            perform_update,
+            prepare_update,
+            apply_update,
+            update_staged,
             update_progress,
             vcs_ignore_read,
             vcs_ignore_save,
-            vcs_ignore_exclude
+            vcs_ignore_exclude,
+            term_list,
+            term_create,
+            term_update,
+            term_remove,
+            term_clear,
+            term_read,
+            term_submit,
+            term_kill,
+            term_ctrl_c,
+            term_list_dirs,
+            term_set_elevated,
+            term_open_project,
+            term_git_bash_info,
+            term_git_bash_detect,
+            term_git_bash_validate,
+            proxy_listeners,
+            proxy_listener_save,
+            proxy_listener_delete,
+            proxy_listener_toggle,
+            proxy_test_connect,
+            proxy_history,
+            proxy_history_clear,
+            proxy_ca_info,
+            proxy_ca_open_dir,
+            proxy_replay
         ])
         .build(tauri::generate_context!())
         .expect("ServicePilot 管理台运行失败")
@@ -1188,37 +1679,224 @@ fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// 检查更新：GitHub Releases 最新版本与当前比较（私有仓库需设置中配 Token）
+/// 检查更新：GitHub Releases 最新版本与当前比较（项目已开源免 Token；
+/// 更新源按设置探测，auto 时官方/代理源并发自动寻找可用源）。
+/// async + spawn_blocking：探测要外调 curl（秒级），同步命令会占死主线程导致界面未响应。
 #[tauri::command]
-fn check_update(state: tauri::State<AppState>) -> Result<updater::UpdateInfo, String> {
-    let token = state.settings.lock().unwrap().github_token.trim().to_string();
-    updater::check(env!("CARGO_PKG_VERSION"), &token)
+async fn check_update(state: tauri::State<'_, AppState>) -> Result<updater::UpdateInfo, String> {
+    let pref = state.settings.lock().unwrap().update_source.clone();
+    tauri::async_runtime::spawn_blocking(move || updater::check(env!("CARGO_PKG_VERSION"), &pref))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
-/// 执行更新：下载安装包→解压→原地交换→拉起新实例；本进程随后退出。
-/// async + spawn_blocking：下载分钟级耗时，同步命令会占死主线程，
-/// 前端 update_progress 轮询命令就永远轮不到执行。
+/// 后台预下载：下载→解压→暂存到 <data>/update/，不交换不重启。
+/// 完成后前端在左下角提醒用户重启替换。async + spawn_blocking：下载分钟级耗时，
+/// 同步命令会占死主线程，前端 update_progress 轮询命令就永远轮不到执行。
 #[tauri::command]
-async fn perform_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let token = state.settings.lock().unwrap().github_token.trim().to_string();
-    let ver = tauri::async_runtime::spawn_blocking(move || updater::perform(&token, env!("CARGO_PKG_VERSION")))
+async fn prepare_update(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let pref = state.settings.lock().unwrap().update_source.clone();
+    let stage = state.data_dir.join("update");
+    tauri::async_runtime::spawn_blocking(move || updater::prepare(&stage, env!("CARGO_PKG_VERSION"), &pref))
         .await
-        .map_err(|e| format!("后台任务失败: {e}"))??;
-    // 拉起新实例再退出：SP_UPDATE_RELAUNCH 让新实例先睡一拍，等旧进程退出
-    // 释放单实例资源（托盘图标/端口/文件锁）后再继续初始化
+        .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 重启替换：用暂存的新版本原地交换当前程序，拉起新实例后退出本进程。
+/// SP_UPDATE_RELAUNCH 让新实例先睡一拍，等旧进程退出释放单实例资源
+/// （托盘图标/端口/文件锁）后再继续初始化。
+#[tauri::command]
+fn apply_update(app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<(), String> {
+    updater::apply(&state.data_dir.join("update"))?;
     if let Ok(cur) = std::env::current_exe() {
-        let _ = std::process::Command::new(&cur)
-            .env("SP_UPDATE_RELAUNCH", "1")
-            .spawn();
+        let _ = std::process::Command::new(&cur).env("SP_UPDATE_RELAUNCH", "1").spawn();
     }
     app.exit(0);
-    Ok(ver)
+    Ok(())
+}
+
+/// 已暂存待替换的新版本号（重启后仍可查询，供前端恢复左下角提醒条）
+#[tauri::command]
+fn update_staged(state: tauri::State<AppState>) -> Option<String> {
+    updater::staged_version(&state.data_dir.join("update"))
 }
 
 /// 更新进度快照（前端 400ms 轮询；phase 见 updater::UpdateProgress）
 #[tauri::command]
 fn update_progress() -> updater::UpdateProgress {
     updater::progress()
+}
+
+// ---------------- 反向代理 ----------------
+
+/// 收集全部项目的监听器快照（引擎全量对齐的输入）
+fn proxy_snapshot(store: &Store) -> Vec<(String, servicepilot::proxy::ProxyListener)> {
+    store
+        .data
+        .projects
+        .iter()
+        .flat_map(|p| p.proxy_listeners.iter().map(move |l| (p.id.clone(), l.clone())))
+        .collect()
+}
+
+/// 项目监听器列表（附运行状态：running=监听中；error 非空为绑定失败等）
+#[derive(Serialize, Clone)]
+struct ProxyListenerDto {
+    #[serde(flatten)]
+    listener: servicepilot::proxy::ProxyListener,
+    running: bool,
+    error: String,
+}
+
+fn proxy_dto_list(state: &AppState, proj: &str) -> Vec<ProxyListenerDto> {
+    let statuses = state.proxy.statuses();
+    state
+        .store
+        .lock()
+        .unwrap()
+        .find_project(proj)
+        .map(|p| {
+            p.proxy_listeners
+                .iter()
+                .map(|l| {
+                    let st = statuses.get(&l.id).cloned().unwrap_or(servicepilot::proxy::ListenerStatus { running: false, error: String::new() });
+                    ProxyListenerDto { listener: l.clone(), running: st.running, error: st.error }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 项目监听器列表（含引擎运行状态与近期请求一并返回，省一次往返）
+#[tauri::command]
+fn proxy_listeners(state: tauri::State<AppState>, proj: String) -> Result<(Vec<ProxyListenerDto>, Vec<servicepilot::proxy::HistoryEntry>), String> {
+    let list = proxy_dto_list(&state, &proj);
+    let history = state.proxy.history(&proj, 100);
+    Ok((list, history))
+}
+
+/// 保存（新增或编辑）监听器：校验（含回环检测）→ 持久化 → 引擎对齐
+#[tauri::command]
+fn proxy_listener_save(
+    state: tauri::State<AppState>,
+    proj: String,
+    listener: servicepilot::proxy::ProxyListener,
+    orig_id: Option<String>,
+) -> Result<Vec<ProxyListenerDto>, String> {
+    let mut l = listener;
+    l.id = l.id.trim().to_string();
+    l.domain_hint = l.domain_hint.trim().to_string();
+    for r in &mut l.rules {
+        r.prefix = r.prefix.trim().to_string();
+        r.target = r.target.trim().to_string();
+    }
+    let orig = orig_id.unwrap_or_default();
+    // 新增用时间戳短 id；编辑沿用原 id（端口唯一性按 id 排除自身）
+    let new_id = if orig.is_empty() {
+        format!("pl-{}", chrono::Local::now().format("%Y%m%d%H%M%S%3f"))
+    } else {
+        orig.clone()
+    };
+    l.id = new_id.clone();
+    servicepilot::proxy::validate_listener(&l)?;
+    let mut store = state.store.lock().unwrap();
+    // 端口唯一性：与其他项目的监听器不允许同端口（本项目内以编辑覆盖为准）
+    for p in &store.data.projects {
+        for other in &p.proxy_listeners {
+            if other.listen_port == l.listen_port && other.id != l.id {
+                return Err(format!("端口 {} 已被项目 \"{}\" 的监听器占用", l.listen_port, p.id));
+            }
+        }
+    }
+    let project = store
+        .find_project_mut(&proj)
+        .ok_or_else(|| format!("项目不存在: {proj}"))?;
+    if orig.is_empty() {
+        project.proxy_listeners.push(l);
+    } else if let Some(slot) = project.proxy_listeners.iter_mut().find(|x| x.id == orig) {
+        *slot = l;
+    } else {
+        return Err(format!("监听器不存在: {orig}"));
+    }
+    store.save()?;
+    drop(store);
+    state.proxy.apply(proxy_snapshot(&state.store.lock().unwrap()));
+    Ok(proxy_dto_list(&state, &proj))
+}
+
+/// 删除监听器并停掉对应监听
+#[tauri::command]
+fn proxy_listener_delete(state: tauri::State<AppState>, proj: String, id: String) -> Result<Vec<ProxyListenerDto>, String> {
+    let mut store = state.store.lock().unwrap();
+    let project = store.find_project_mut(&proj).ok_or_else(|| format!("项目不存在: {proj}"))?;
+    let before = project.proxy_listeners.len();
+    project.proxy_listeners.retain(|l| l.id != id);
+    if project.proxy_listeners.len() == before {
+        return Err(format!("监听器不存在: {id}"));
+    }
+    store.save()?;
+    drop(store);
+    state.proxy.apply(proxy_snapshot(&state.store.lock().unwrap()));
+    Ok(proxy_dto_list(&state, &proj))
+}
+
+/// 启用/停用监听器（停用即关闭监听释放端口）
+#[tauri::command]
+fn proxy_listener_toggle(state: tauri::State<AppState>, proj: String, id: String, enabled: bool) -> Result<Vec<ProxyListenerDto>, String> {
+    let mut store = state.store.lock().unwrap();
+    let project = store.find_project_mut(&proj).ok_or_else(|| format!("项目不存在: {proj}"))?;
+    let slot = project.proxy_listeners.iter_mut().find(|l| l.id == id).ok_or_else(|| format!("监听器不存在: {id}"))?;
+    slot.enabled = enabled;
+    servicepilot::proxy::validate_listener(slot)?;
+    store.save()?;
+    drop(store);
+    state.proxy.apply(proxy_snapshot(&state.store.lock().unwrap()));
+    Ok(proxy_dto_list(&state, &proj))
+}
+
+/// 上游可达性探测（GET，5s 超时），返回 (状态码, 耗时 ms)
+#[tauri::command]
+fn proxy_test_connect(state: tauri::State<AppState>, target: String, allow_invalid_cert: bool) -> Result<(u16, u64), String> {
+    state.proxy.test_connect(&target, allow_invalid_cert)
+}
+
+/// 近期请求历史（每监听器环形共享总池，按项目过滤，最新在前）
+#[tauri::command]
+fn proxy_history(state: tauri::State<AppState>, proj: String, limit: Option<usize>) -> Vec<servicepilot::proxy::HistoryEntry> {
+    state.proxy.history(&proj, limit.unwrap_or(100))
+}
+
+/// 清空项目请求历史
+#[tauri::command]
+fn proxy_history_clear(state: tauri::State<AppState>, proj: String) {
+    state.proxy.history_clear(&proj)
+}
+
+/// 自签 CA 证书信息（auto 模式 TLS 用；引导用户导入系统信任库）
+#[derive(Serialize, Clone)]
+struct CaInfoDto {
+    path: String,
+    exists: bool,
+}
+
+#[tauri::command]
+fn proxy_ca_info(state: tauri::State<AppState>) -> CaInfoDto {
+    let p = servicepilot::proxy::ca_cert_path(&state.data_dir);
+    CaInfoDto { path: p.display().to_string(), exists: p.exists() }
+}
+
+/// 打开 CA 证书所在目录（资源管理器）
+#[tauri::command]
+fn proxy_ca_open_dir(state: tauri::State<AppState>) {
+    let dir = state.data_dir.join("proxy-ca");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+}
+
+/// 请求重放：向监听端口按原路径重发 GET（重新走匹配规则，结果计入历史）
+#[tauri::command]
+fn proxy_replay(state: tauri::State<AppState>, port: u16, path: String) -> Result<(u16, u64), String> {
+    state.proxy.replay(port, &path)
 }
 
 /// 系统托盘：左键显示主窗口，右键菜单（打开主界面 / 退出应用）
@@ -1269,6 +1947,7 @@ mod tests {
             remark: String::new(),
             services: vec![],
             workdir: None,
+            proxy_listeners: Vec::new(),
         });
         store.data.projects.push(Project {
             id: "demo".into(),
@@ -1289,6 +1968,7 @@ mod tests {
                 classpath: vec![],
             }],
             workdir: None,
+            proxy_listeners: Vec::new(),
         });
         let mut mgr = Manager::new();
         let ov = build_overview(&store, &mut mgr, &std::env::temp_dir());

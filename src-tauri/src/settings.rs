@@ -19,14 +19,40 @@ pub struct Settings {
     pub theme: String,
     /// 日志字号（px）：主日志面板与首页日志卡共用，前端按钮调节
     pub log_font_size: u32,
-    /// GitHub Token（私有仓库检查更新用，建议只读权限；留空则仅可检测公开仓库）
-    pub github_token: String,
+    /// 更新源：auto（按序探测官方/代理源取首个可用）| official | gh-proxy.com | ghproxy.net | ghfast.top
+    pub update_source: String,
+    /// 默认终端类型：cmd | powershell | bash | sh（项目终端与会话新建的默认项）
+    pub term_default_kind: String,
+    /// Git Bash 可执行文件路径（bash.exe）；空 = 自动检测，手动填写优先于自动检测
+    pub git_bash_path: String,
 }
 
 /// 日志字号合法范围（px）
 pub const LOG_FONT_MIN: u32 = 10;
 pub const LOG_FONT_MAX: u32 = 24;
 pub const LOG_FONT_DEFAULT: u32 = 13;
+
+/// 默认终端类型（设置项 term_default_kind 的合法取值）
+pub const TERM_KINDS: [&str; 4] = ["cmd", "powershell", "bash", "sh"];
+
+/// 按操作系统取默认终端：Windows → cmd，其余 → sh（无设置时也成立）
+pub fn term_kind_default() -> &'static str {
+    if cfg!(windows) {
+        "cmd"
+    } else {
+        "sh"
+    }
+}
+
+/// 非法/缺失的终端类型一律收敛为 OS 默认（避免脏数据让项目终端打不开）
+pub fn norm_term_kind(v: &str) -> String {
+    let v = v.trim().to_lowercase();
+    if TERM_KINDS.contains(&v.as_str()) {
+        v
+    } else {
+        term_kind_default().into()
+    }
+}
 
 /// 越界值收敛到合法范围（非法/缺失一律回默认，避免脏数据进 settings.json）
 pub fn clamp_log_font_size(v: u32) -> u32 {
@@ -45,7 +71,9 @@ impl Default for Settings {
             kill_on_exit: false,
             theme: "dark".into(),
             log_font_size: LOG_FONT_DEFAULT,
-            github_token: String::new(),
+            update_source: "auto".into(),
+            term_default_kind: term_kind_default().into(),
+            git_bash_path: String::new(),
         }
     }
 }
@@ -134,6 +162,20 @@ mod tests {
         assert!(!s.kill_on_exit, "默认退出不应终止服务（保持「工具退出服务照常运行」的设计）");
         assert_eq!(s.theme, "dark");
         assert_eq!(s.log_font_size, LOG_FONT_DEFAULT);
+        assert_eq!(
+            s.term_default_kind,
+            term_kind_default(),
+            "默认终端类型应跟随操作系统（Windows=cmd / 其他=sh）"
+        );
+    }
+
+    #[test]
+    fn term_kind_normalized() {
+        assert_eq!(norm_term_kind("cmd"), "cmd");
+        assert_eq!(norm_term_kind(" PowerShell "), "powershell", "前后空白与大小写归一");
+        assert_eq!(norm_term_kind("BASH"), "bash");
+        assert_eq!(norm_term_kind("pwsh"), term_kind_default(), "非法值回 OS 默认");
+        assert_eq!(norm_term_kind(""), term_kind_default());
     }
 
     #[test]
@@ -162,6 +204,7 @@ mod tests {
         assert!(w.is_none());
         assert_eq!(s2.theme, "light");
         assert!(s2.close_to_tray, "缺失字段必须补默认值");
+        assert_eq!(s2.git_bash_path, "", "旧配置无 git_bash_path 时应补空（自动检测）");
         // 损坏文件回退默认
         std::fs::write(Settings::path(&dir), "{oops").unwrap();
         let (s3, w) = Settings::load(&dir);

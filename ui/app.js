@@ -3,42 +3,250 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
-const LOG_MAX_NODES = 4000;
 
 const ui = {
   tree: $("svc-tree"),
-  topbar: $("topbar"),
-  logCard: document.querySelector(".log-card"),
-  ph: $("project-home"),
-  logBody: $("log-body"),
-  logPath: $("log-path"),
-  autoscroll: $("autoscroll"),
   toast: $("toast"),
-  sideFoot: $("side-foot"), // 保留引用：测试桩直接点这个元素触发检查更新
-  fontVal: $("font-val"),
+  sideFoot: $("side-foot"), // 版本栏引用（检查更新入口已移至 btn-check-upd，onVersionClick 借此做置灰反馈）
 };
 
 const state = {
   projects: [],        // 项目列表（含暂无服务的）
   rows: [],            // 服务行
-  selected: null,      // "proj/svc"
-  view: "service",     // service=服务日志视图 | project=项目首页
-  projectHome: null,   // 首页当前项目 id
-  phInfo: null,        // 首页当前项目的绑定信息（workdir/vcs）
-  phSel: new Set(),    // 首页待提交变更勾选的路径
-  phChanges: [],       // 首页待提交变更原始列表（视图切换重渲染用）
-  chgView: "list",     // 待提交变更视图：list=平铺列表 | tree=树形目录
-  logOffset: 0,
+  selected: null,      // 活动标签页镜像：service 页 = "proj/svc"（侧栏高亮/快捷键消费）
+  view: "service",     // 活动标签页镜像：service | project | term
+  projectHome: null,   // 活动标签页镜像：project 页 = 项目 id
   treeSig: null,          // 侧栏树数据签名（未变化则跳过重建，防悬停闪烁）
   actionLock: false,
   busy: null,          // svc 动作进行中 {cmd,key,label}（顶栏按钮 loading 态由渲染消费）
   settings: null,      // 后端 settings.json（auto_start/notify/close_to_tray/theme）
-  phLogSt: new Map(),  // 项目首页每服务日志状态：key -> {count, lastWasProgress, offset}
 };
 const prevStateMap = new Map(); // key -> "running"|"exited"|"stopped"，用于状态变化通知
-const PH_LOG_MAX = 400;         // 首页每服务日志卡片的最大节点数
-// 主日志面板的折叠渲染状态（与 state.logLineCount 等价，抽出来供通用函数复用）
-const mainLogSt = { count: 0, lastWasProgress: false };
+const LOG_MAX_NODES = 4000;     // 服务页主日志面板的最大节点数
+
+// ---------------- 多标签页 ----------------
+// 每个标签页持有独立 DOM（.page）与独立状态；切换仅显隐 page（不销毁、不重渲染、
+// 不重新请求），因此滚动位置 / 勾选 / 输入 / 日志增量全部原样保留；
+// 仅首次打开时做一次初始化加载（pollSvcFromTail / initProjectPage）。
+const tabs = {
+  bar: $("tabbar"),
+  host: $("page-host"),
+  list: [],          // {id, kind:"service"|"project"|"term", page, ...每类页私有状态}
+  activeId: null,
+};
+
+function tabById(id) {
+  return tabs.list.find((t) => t.id === id) || null;
+}
+function activeTab() {
+  return tabById(tabs.activeId);
+}
+
+function tabTitle(tab) {
+  if (tab.kind === "service") {
+    const r = state.rows.find((x) => `${x.proj_id}/${x.id}` === tab.key);
+    return r ? (r.name ? `${r.name} (${r.id})` : r.id) : tab.key;
+  }
+  if (tab.kind === "project") {
+    const p = state.projects.find((x) => x.id === tab.pid);
+    return p ? `${p.name} (${tab.pid})` : tab.pid;
+  }
+  if (tab.kind === "term") {
+    // 终端标签标题即会话名（⌨ 一键创建时由后端自动命名「终端 N」）
+    if (tab.sid != null && typeof termState !== "undefined") {
+      const s = termState.sessions.find((x) => x.id === tab.sid);
+      if (s) return s.name;
+    }
+    return "终端";
+  }
+  return "终端";
+}
+
+function renderTabbar() {
+  // 签名守卫：标题/活动态没变就跳过重建（refresh 每 1.2s 调一次，防悬停闪烁）
+  const sig = JSON.stringify(tabs.list.map((t) => [t.id, tabTitle(t), t.id === tabs.activeId]));
+  if (sig === tabs.sig) return;
+  tabs.sig = sig;
+  tabs.bar.innerHTML = "";
+  const icoOf = { service: "▤", project: "⌂", term: "⌨" };
+  for (const t of tabs.list) {
+    const el = document.createElement("div");
+    el.className = "app-tab" + (t.id === tabs.activeId ? " active" : "");
+    el.dataset.id = t.id;
+    const title = tabTitle(t);
+    el.innerHTML =
+      `<span class="app-tab-ico">${icoOf[t.kind] || "▪"}</span>` +
+      `<span class="app-tab-title"></span>` +
+      `<span class="app-tab-x" title="关闭标签页">✕</span>`;
+    el.querySelector(".app-tab-title").textContent = title;
+    el.title = `${title}（中键或 ✕ 关闭）`;
+    el.addEventListener("click", (e) => {
+      if (e.target.closest(".app-tab-x")) {
+        closeTab(t);
+        return;
+      }
+      activateTab(t);
+    });
+    el.addEventListener("auxclick", (e) => {
+      if (e.button === 1) closeTab(t);
+    });
+    tabs.bar.appendChild(el);
+  }
+  updateEmptyMain();
+}
+
+function updateEmptyMain() {
+  const empty = $("main-empty");
+  if (empty) empty.hidden = tabs.list.length > 0;
+}
+
+// 激活标签页：只切 hidden，不改任何页内数据
+function activateTab(tab) {
+  if (!tab || tab.id === tabs.activeId) return;
+  restoreZoom(); // 放大中的首页卡片先还原，避免跨页残留
+  const cur = activeTab();
+  if (cur) cur.page.hidden = true;
+  tabs.activeId = tab.id;
+  tab.page.hidden = false;
+  // 状态镜像：侧栏高亮 / 快捷键 / 树签名都消费这三个字段
+  if (tab.kind === "service") {
+    state.view = "service";
+    state.selected = tab.key;
+    state.projectHome = null;
+  } else if (tab.kind === "project") {
+    state.view = "project";
+    state.selected = null;
+    state.projectHome = tab.pid;
+  } else {
+    state.view = "term";
+    state.selected = null;
+    state.projectHome = null;
+    // 终端标签绑定会话：激活对应会话视图（每会话一个标签，独立切换）
+    if (tab.kind === "term" && window.selectTermSession) selectTermSession(tab.sid);
+  }
+  $("btn-term").classList.toggle("active", tab.kind === "term");
+  renderTree();
+  renderTabbar();
+  if (tab.kind === "term" && window.onTermTabShown) onTermTabShown();
+}
+
+// 打开服务标签页：已打开则直接切换（零开销），否则实例化页面并做一次初始化加载
+function openServiceTab(key) {
+  const id = "svc:" + key;
+  let t = tabById(id);
+  if (!t) {
+    t = {
+      id,
+      kind: "service",
+      key,
+      offset: 0,
+      st: { count: 0, lastWasProgress: false },
+      page: buildServicePage(key),
+    };
+    t.page.hidden = true;
+    tabs.host.appendChild(t.page);
+    tabs.list.push(t);
+    renderTopbar(t);
+    pollSvcFromTail(t); // 首次打开：初始化加载（从尾部预热，此后按 offset 增量续读）
+  }
+  activateTab(t);
+}
+
+// 打开项目标签页：同上；首页数据（提交历史/变更/端口/日志卡）只在首次打开时加载
+function openProjectTab(pid) {
+  const id = "proj:" + pid;
+  let t = tabById(id);
+  if (!t) {
+    t = {
+      id,
+      kind: "project",
+      pid,
+      phSel: new Set(),        // 待提交变更勾选
+      phChanges: [],           // 变更原始列表（视图切换重渲染用）
+      phInfo: null,            // 绑定信息（workdir/vcs）
+      chgView: "list",         // list=平铺 | tree=树形
+      chgCollapse: new Map(),  // 树形视图目录折叠状态
+      phLogSt: new Map(),      // 每服务日志卡状态：key -> {count,lastWasProgress,offset,autoscroll}
+      phPorts: [],             // 展示中的端口占用（一键清理作用域）
+      page: buildProjectPage(pid),
+    };
+    t.page.hidden = true;
+    tabs.host.appendChild(t.page);
+    tabs.list.push(t);
+    initProjectPage(t); // 首次打开：初始化加载
+  }
+  activateTab(t);
+}
+
+// 打开终端标签页：一个会话一个标签（term:<sid>），可多开、独立切换；
+// 不带 sid 时绑定「尚未开标签」的最新会话（全部已绑定则激活最新的），无会话时开未绑定终端页
+function openTermTab(sid) {
+  if (sid && typeof sid === "object") sid = null; // 兼容直接挂 click 事件收到 event 的情况
+  if (sid == null) sid = pickTermSidForTab();
+  const key = sid != null ? "term:" + sid : "term";
+  // 首个会话标签打开后，未绑定的旧「终端」页失去存在意义（占位职责已由会话标签接管）
+  const legacy = tabById("term");
+  if (sid != null && legacy) closeTab(legacy);
+  let t = tabById(key);
+  if (!t) {
+    t = { id: key, kind: "term", sid: sid ?? null, page: $("term-card") };
+    tabs.list.push(t);
+    // term.js 自带会话轮询与事件监听（全局常驻），无需额外初始化加载
+  }
+  activateTab(t);
+}
+
+// 挑选要绑定到新标签的会话：优先「还没有标签」的会话（取最新），否则最新会话
+function pickTermSidForTab() {
+  if (typeof termState === "undefined" || !termState.sessions.length) return null;
+  const bound = new Set(tabs.list.filter((t) => t.kind === "term" && t.sid != null).map((t) => t.sid));
+  const free = termState.sessions.filter((s) => !bound.has(s.id));
+  const pool = free.length ? free : termState.sessions;
+  return pool[pool.length - 1].id;
+}
+
+// 会话被关闭（term_remove）时，其绑定的终端标签页随之关闭
+function closeTermTabFor(sid) {
+  const t = tabById("term:" + sid);
+  if (t) closeTab(t);
+}
+window.closeTermTabFor = closeTermTabFor;
+
+// 关闭标签页：服务/项目页销毁 DOM 与状态；终端标签即会话——关闭时一并结束会话
+function closeTab(tab) {
+  const i = tabs.list.indexOf(tab);
+  if (i < 0) return;
+  const wasActive = tab.id === tabs.activeId;
+  if (tab.kind === "project") restoreZoom(); // 放大中的卡片先归位再拆页
+  if (tab.kind !== "term") tab.page.remove();
+  if (tab.kind === "term" && tab.sid != null && window.closeTermSessionFor) {
+    window.closeTermSessionFor(tab.sid); // 会话管理按钮已移除，✕ 关标签 = 结束会话
+  }
+  tabs.list.splice(i, 1);
+  if (wasActive) {
+    tabs.activeId = null;
+    if (tab.kind === "term") tab.page.hidden = true;
+    const next = tabs.list[Math.min(i, tabs.list.length - 1)];
+    if (next) {
+      activateTab(next);
+    } else {
+      state.view = "service";
+      state.selected = null;
+      state.projectHome = null;
+      $("btn-term").classList.remove("active");
+      renderTree();
+    }
+  }
+  renderTabbar();
+}
+
+// 指向已删除项目/服务的标签页随数据刷新自动关闭
+function closeStaleTabs() {
+  for (const t of [...tabs.list]) {
+    if (t.kind === "service" && !state.rows.some((r) => `${r.proj_id}/${r.id}` === t.key)) closeTab(t);
+    else if (t.kind === "project" && !state.projects.some((p) => p.id === t.pid)) closeTab(t);
+  }
+}
 
 // ---------------- 工具 ----------------
 function fmtUptime(secs) {
@@ -56,10 +264,34 @@ function toast(text, isErr) {
   toastTimer = setTimeout(() => ui.toast.classList.add("hidden"), 3800);
 }
 
+// 进行中阶段：后端 activity 登记（构建中 / 启动中）。此时 state 仍是 stopped
+//（进程尚未拉起），但任务必须能被终止 ⇒ 展示为「进行中」并给出可用的停止按钮
+const PHASE_TEXT = { building: "构建中", starting: "启动中" };
+function rowPhase(r) {
+  return r && PHASE_TEXT[r.phase] ? r.phase : null;
+}
+function isStartCmd(cmd) {
+  return cmd === "svc_start" || cmd === "svc_start_nobuild" || cmd === "svc_restart" || cmd === "svc_restart_nobuild" || cmd === "svc_build_full";
+}
+// 该服务当前是否处于「进行中」：后端登记的阶段优先，其次看本标签页刚发起的动作
+//（后端登记有毫秒级延迟，靠本地 busy 消除点击瞬间的按钮空档）
+function rowBusy(r) {
+  if (!r) return false;
+  if (rowPhase(r)) return true;
+  return !!(state.busy && state.busy.key === `${r.proj_id}/${r.id}` && isStartCmd(state.busy.cmd));
+}
+
 function stateText(row) {
+  const ph = rowPhase(row);
+  if (ph) return PHASE_TEXT[ph];
   if (row.state === "running") return "运行中";
   if (row.state === "exited") return `已退出${row.exit_code != null ? `(${row.exit_code})` : ""}`;
   return "已停止";
+}
+
+// 状态徽标/状态灯的样式类：进行中覆盖三态
+function stateClsOf(row) {
+  return rowPhase(row) || (row.state === "running" ? "running" : row.state === "exited" ? "exited" : "stopped");
 }
 
 // 日志级别判定移至 log-level.js（spLineClass，纯函数可 node 单测）；
@@ -80,7 +312,10 @@ function renderSettings() {
   $("set-notify").checked = !!s.notify;
   $("set-killonexit").checked = !!s.kill_on_exit;
   $("set-tray").checked = !!s.close_to_tray;
-  $("set-token").value = s.github_token || "";
+  $("set-upd-source").value = s.update_source || "auto";
+  $("set-term-kind").value = s.term_default_kind || "cmd";
+  $("set-gitbash").value = s.git_bash_path || "";
+  refreshGitBashState();
   document.querySelectorAll("#theme-seg button").forEach((b) => {
     b.classList.toggle("active", b.dataset.t === s.theme);
   });
@@ -104,6 +339,30 @@ $("btn-settings").addEventListener("click", () => {
   renderSettings();
   openModal("modal-settings");
 });
+
+// 设置弹窗左侧菜单：点击滚动定位 + 高亮；列表滚动时跟随高亮当前分区
+function setNavActive(target) {
+  document.querySelectorAll("#settings-nav button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.target === target),
+  );
+}
+$("settings-nav").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-target]");
+  if (!b) return;
+  setNavActive(b.dataset.target);
+  document.getElementById(b.dataset.target)?.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+$("settings-list").addEventListener("scroll", () => {
+  const list = $("settings-list");
+  const cats = [...list.querySelectorAll(".set-cat")];
+  const lr = list.getBoundingClientRect();
+  let cur = cats[0]?.id;
+  for (const c of cats) {
+    if (c.getBoundingClientRect().top - lr.top <= 16) cur = c.id;
+  }
+  if (cur) setNavActive(cur);
+});
+$("btn-settings-size").addEventListener("click", () => $("settings-box").classList.toggle("enlarged"));
 $("set-autostart").addEventListener("change", (e) => saveSettings({ auto_start: e.target.checked }));
 $("set-notify").addEventListener("change", (e) => saveSettings({ notify: e.target.checked }));
 $("set-killonexit").addEventListener("change", async (e) => {
@@ -118,19 +377,109 @@ $("set-killonexit").addEventListener("change", async (e) => {
   }
 });
 $("set-tray").addEventListener("change", (e) => saveSettings({ close_to_tray: e.target.checked }));
+$("set-term-kind").addEventListener("change", async (e) => {
+  const ok = await saveSettings({ term_default_kind: e.target.value });
+  if (ok) toast(`默认终端类型已设为 ${e.target.options[e.target.selectedIndex].text.split("（")[0]}`, false);
+});
 document.querySelectorAll("#theme-seg button").forEach((b) => {
   b.addEventListener("click", () => saveSettings({ theme: b.dataset.t }));
+});
+
+// ---------------- Git Bash 路径 ----------------
+// 手动配置优先于自动检测；输入框留空即回自动。校验与检测都走 IPC，不本地猜测路径
+function renderGitBashState(info) {
+  const el = $("gitbash-state");
+  el.className = "gitbash-state";
+  if (!info) {
+    el.textContent = "无法读取状态";
+    el.classList.add("err");
+    return;
+  }
+  if (info.error) {
+    el.textContent = `配置无效：${info.error}（修正或清除后生效）`;
+    el.classList.add("err");
+    return;
+  }
+  if (info.source === "manual" && info.path) {
+    el.textContent = `手动配置生效：${info.path}`;
+    el.classList.add("ok");
+    return;
+  }
+  if (info.source === "auto" && info.path) {
+    el.textContent = `自动检测：${info.path}`;
+    el.classList.add("ok");
+    return;
+  }
+  el.textContent = "未检测到 Git Bash：Bash 会话将使用 PATH 上的 bash（可能是 WSL）；可手动指定路径";
+  el.classList.add("warn");
+}
+
+async function refreshGitBashState() {
+  try {
+    renderGitBashState(await invoke("term_git_bash_info"));
+  } catch (e) {
+    renderGitBashState(null);
+  }
+}
+
+$("btn-gitbash-detect").addEventListener("click", async () => {
+  const btn = $("btn-gitbash-detect");
+  btn.disabled = true;
+  btn.textContent = "检测中";
+  try {
+    const found = await invoke("term_git_bash_detect");
+    if (found) {
+      $("set-gitbash").value = found;
+      toast(`已检测到 Git Bash：${found}（点保存后生效）`, false);
+    } else {
+      toast("未检测到 Git Bash，请手动指定 bash.exe 路径", true);
+    }
+  } catch (e) {
+    toast("检测失败: " + e, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "检测";
+    await refreshGitBashState();
+  }
+});
+
+$("btn-gitbash-clear").addEventListener("click", async () => {
+  $("set-gitbash").value = "";
+  const ok = await saveSettings({ git_bash_path: "" });
+  if (ok) toast("已清除手动配置，回到自动检测", false);
+  await refreshGitBashState();
+});
+
+$("set-gitbash").addEventListener("change", async (e) => {
+  const raw = e.target.value.trim();
+  if (!raw) {
+    const ok = await saveSettings({ git_bash_path: "" });
+    if (ok) toast("已清除手动配置，回到自动检测", false);
+    await refreshGitBashState();
+    return;
+  }
+  // 先校验再落库：无效路径不入配置（避免下次启动 Bash 会话直接失败）
+  try {
+    const norm = await invoke("term_git_bash_validate", { path: raw });
+    e.target.value = norm;
+    const ok = await saveSettings({ git_bash_path: norm });
+    if (ok) toast("Git Bash 路径已保存", false);
+  } catch (err) {
+    toast("路径无效: " + err, true);
+    await refreshGitBashState();
+    e.target.value = state.settings?.git_bash_path || "";
+  }
 });
 
 // ---------------- 日志字号 ----------------
 // 与后端 settings.rs 的 LOG_FONT_* 常量保持一致：10~24px，越界回 13
 const LOG_FONT_MIN = 10, LOG_FONT_MAX = 24, LOG_FONT_DEFAULT = 13;
 
-/// 应用字号到 CSS 变量（.log-body 与 .ph-log-body 共用），并显示当前值
+/// 应用字号到 CSS 变量（.log-body 与 .ph-log-body 共用），并刷新所有服务页的字号显示
 function applyLogFont(size) {
   const v = clampLogFont(size);
   document.documentElement.style.setProperty("--log-font", v + "px");
-  ui.fontVal.textContent = v;
+  document.querySelectorAll(".font-val").forEach((n) => (n.textContent = v));
   return v;
 }
 function clampLogFont(v) {
@@ -147,20 +496,77 @@ function adjustLogFont(delta) {
     if (!ok) applyLogFont(state.settings?.log_font_size); // 保存失败回显后端值
   });
 }
-$("font-minus").addEventListener("click", () => adjustLogFont(-1));
-$("font-plus").addEventListener("click", () => adjustLogFont(1));
 
-// ---------------- 检查更新 / 自更新 ----------------
+// ---------------- 检查更新 / 自更新（预下载暂存 → 重启替换两段式） ----------------
 let latestUpdate = null; // check_update 结果缓存（升级窗口与版本号红点共用）
-let upgradeBusy = false; // 升级执行中：禁用按钮、允许随时重开升级窗口看进度
+let upgradeBusy = false; // 预下载进行中：禁用按钮、允许随时重开升级窗口看进度
+let stagedVer = null; // 已暂存待替换的版本号（非 null = 左下角提醒条可见）
+let bgPoll = null; // 后台预下载的进度轮询定时器
 
 function setUpdDot(on) {
   $("upd-dot").classList.toggle("hidden", !on);
+  $("upd-dot-check").classList.toggle("hidden", !on); // 右下角检查按钮同步挂点
 }
+
+$("btn-check-upd").addEventListener("click", onVersionClick);
 
 function setUpdateUI(text, showDoBtn) {
   $("upd-desc").textContent = text;
   $("btn-do-update").classList.toggle("hidden", !showDoBtn);
+}
+
+// 左下角就绪提醒条：新版本已暂存，点击重启替换
+function showReadyBar(ver) {
+  stagedVer = ver;
+  $("upd-ready-text").textContent = `新版本 v${ver} 已就绪，点击重启替换`;
+  $("btn-upgrade-now").textContent = "重启并替换";
+  $("upd-ready").classList.remove("hidden");
+}
+
+function hideReadyBar() {
+  stagedVer = null;
+  $("btn-upgrade-now").textContent = "立即升级";
+  $("upd-ready").classList.add("hidden");
+}
+
+// 重启替换：后端原地交换程序并拉起新实例退出；成功路径上本界面随即关闭
+async function applyStaged() {
+  $("upd-ready-text").textContent = "正在重启替换…";
+  try {
+    await invoke("apply_update");
+    return true;
+  } catch (e) {
+    toast(`重启替换失败: ${e}`, true);
+    showReadyBar(stagedVer);
+    return false;
+  }
+}
+
+$("upd-ready").addEventListener("click", () => {
+  if (stagedVer) applyStaged();
+});
+
+// 后台预下载：启动发现新版本即自动进行（静默失败），就绪后左下角提醒重启替换
+function startBgPrepare() {
+  if (upgradeBusy || stagedVer) return;
+  upgradeBusy = true;
+  $("btn-upgrade-now").disabled = true;
+  bgPoll = setInterval(async () => {
+    const p = await invoke("update_progress").catch(() => null);
+    if (p) renderUpgradeProgress(p);
+  }, 600);
+  invoke("prepare_update")
+    .then((v) => {
+      showReadyBar(v);
+      toast(`新版本 v${v} 已下载完成，点击左下角「重启替换」生效`, false);
+    })
+    .catch(() => {}) // 后台预下载失败静默：红点保留，可经版本号手动重试
+    .finally(() => {
+      clearInterval(bgPoll);
+      bgPoll = null;
+      upgradeBusy = false;
+      $("btn-upgrade-now").disabled = false;
+    });
 }
 
 // 打开升级窗口：填充版本信息与说明；升级进行中则保持进度区可见
@@ -174,24 +580,23 @@ function openUpgradeModal(u) {
   $("upg-notes").textContent = lines.length > 60 ? lines.slice(0, 60).join("\n") + "\n…" : notes || "（无更新说明）";
   $("btn-upgrade-now").disabled = upgradeBusy;
   $("btn-upgrade-later").disabled = upgradeBusy;
-  $("btn-upgrade-now").classList.toggle("hidden", !u.has_update);
+  $("btn-upgrade-now").classList.toggle("hidden", !u.has_update && !stagedVer);
+  if (stagedVer) showReadyBar(stagedVer); // 按钮文案随暂存态同步
   $("upg-progress").classList.toggle("hidden", !upgradeBusy);
   $("upg-error").classList.toggle("hidden", upgradeBusy);
   openModal("modal-upgrade");
 }
 
-// 版本号点击：有缓存的新版本直接弹窗，否则现场检查一轮（无更新 → toast）
+// 版本号仅展示；检查更新入口统一走右下角 ⟳（btn-check-upd）
 async function onVersionClick() {
-  if (upgradeBusy) {
-    openUpgradeModal(latestUpdate);
-    return;
-  }
-  if (latestUpdate && latestUpdate.has_update) {
+  if (upgradeBusy || latestUpdate?.has_update) {
     openUpgradeModal(latestUpdate);
     return;
   }
   const foot = $("side-foot");
+  const btn = $("btn-check-upd");
   foot.style.opacity = ".5";
+  btn.classList.add("loading");
   try {
     const u = await invoke("check_update");
     latestUpdate = u;
@@ -205,20 +610,23 @@ async function onVersionClick() {
     toast(`检查更新失败：${err}`, true);
   } finally {
     foot.style.opacity = "";
+    btn.classList.remove("loading");
   }
 }
-$("side-foot").addEventListener("click", onVersionClick);
+
+$("btn-check-upd").addEventListener("click", onVersionClick);
 
 $("btn-upgrade-later").addEventListener("click", () => closeModal("modal-upgrade"));
 
 // 进度条渲染：total 已知按百分比，未知走不确定态滑动条
 function renderUpgradeProgress(p) {
   const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : null;
-  const label = { download: "下载安装包", extract: "解压安装包", swap: "替换程序文件", done: "完成，正在重启" }[p.phase] || p.phase;
+  const label = { download: "下载安装包", extract: "解压安装包", ready: "下载完成，等待替换", swap: "替换程序文件" }[p.phase] || p.phase;
+  const src = p.source ? `（${p.source}）` : "";
   $("upg-phase").textContent =
     p.phase === "download" && pct !== null
-      ? `下载安装包 ${pct}%（${fmtSize(p.downloaded)} / ${fmtSize(p.total)}）`
-      : `${label}…`;
+      ? `下载安装包 ${pct}%（${fmtSize(p.downloaded)} / ${fmtSize(p.total)}）${src}`
+      : `${label}${src}…`;
   $("upg-bar-fill").style.width = pct === null ? "100%" : pct + "%";
   $("upg-bar-fill").classList.toggle("upg-indeterminate", pct === null);
 }
@@ -233,43 +641,56 @@ function upgradeFail(msg) {
   errBox.classList.remove("hidden");
 }
 
+// 立即升级：已暂存 → 直接重启替换；未暂存 → 预下载（进度可见）→ 就绪后自动替换
 $("btn-upgrade-now").addEventListener("click", async () => {
-  if (!latestUpdate?.has_update || upgradeBusy) return;
+  if (upgradeBusy) return;
+  if (stagedVer) {
+    $("btn-upgrade-now").disabled = true;
+    $("btn-upgrade-later").disabled = true;
+    renderUpgradeProgress({ phase: "swap", downloaded: 0, total: 0, source: "" });
+    $("upg-progress").classList.remove("hidden");
+    $("upg-error").classList.add("hidden");
+    await applyStaged();
+    return;
+  }
+  if (!latestUpdate?.has_update) return;
   upgradeBusy = true;
   $("btn-upgrade-now").disabled = true;
   $("btn-upgrade-later").disabled = true;
   $("upg-error").classList.add("hidden");
   $("upg-progress").classList.remove("hidden");
-  renderUpgradeProgress({ phase: "download", downloaded: 0, total: latestUpdate.size || 0 });
-  toast("正在下载并更新，完成后应用将自动重启…", false);
-  // 进度轮询：perform_update 在后端阻塞线程里跑，用独立命令读全局进度状态
+  renderUpgradeProgress({ phase: "download", downloaded: 0, total: latestUpdate.size || 0, source: "" });
+  toast("正在下载并更新，完成后应用将自动重启替换…", false);
+  // 进度轮询：prepare_update 在后端阻塞线程里跑，用独立命令读全局进度状态；
+  // ready（暂存完成）即自动替换——手动触发的升级用户预期一步到位
   const poll = setInterval(async () => {
     try {
       const p = await invoke("update_progress");
       renderUpgradeProgress(p);
-      // done 不在此收尾：后端成功后拉起新实例并退出本进程，界面随即关闭；
-      // 若进程退出导致 invoke 中断报错，进度停留在 done 也是可接受终态
-      if (p.phase === "failed") {
+      if (p.phase === "ready") {
+        clearInterval(poll);
+        showReadyBar(stagedVer || latestUpdate?.latest);
+        await applyStaged();
+      } else if (p.phase === "failed") {
         clearInterval(poll);
         upgradeFail(p.error || "更新失败");
       }
-    } catch (_) { /* 后端退出瞬间 invoke 会失败，忽略等下一轮 */ }
+    } catch (_) { /* 替换重启瞬间 invoke 会失败，忽略等下一轮 */ }
   }, 400);
   try {
-    await invoke("perform_update");
+    await invoke("prepare_update");
   } catch (err) {
     clearInterval(poll);
-    // 正常成功路径后端直接退进程，到不了这里；只有失败才带错误回来。
-    // 退出瞬间的中断报错要甄别：进度已 done 就不算失败
-    const p = await invoke("update_progress").catch(() => null);
-    if (!p || p.phase !== "done") {
+    // 正常成功路径会走到 ready 分支自动替换并退进程，到不了这里；
+    // 退出瞬间的中断报错要甄别：已暂存就不算失败
+    if (!stagedVer) {
       upgradeFail(`更新失败：${err}`);
       toast(`更新失败: ${err}`, true);
     }
   }
 });
 
-$("set-token").addEventListener("change", (e) => saveSettings({ github_token: e.target.value.trim() }));
+$("set-upd-source").addEventListener("change", (e) => saveSettings({ update_source: e.target.value }));
 
 $("btn-check-update").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
@@ -279,9 +700,9 @@ $("btn-check-update").addEventListener("click", async (e) => {
     latestUpdate = await invoke("check_update");
     setUpdDot(latestUpdate.has_update);
     if (latestUpdate.has_update) {
-      setUpdateUI(`发现新版本 v${latestUpdate.latest}（当前 v${latestUpdate.current}），可下载更新`, true);
+      setUpdateUI(`发现新版本 v${latestUpdate.latest}（当前 v${latestUpdate.current}，来自 ${latestUpdate.source}）`, true);
     } else {
-      setUpdateUI(`当前版本 v${latestUpdate.current} 已是最新`, false);
+      setUpdateUI(`当前版本 v${latestUpdate.current} 已是最新（来自 ${latestUpdate.source}）`, false);
     }
   } catch (err) {
     setUpdateUI(`检查失败：${err}`, false);
@@ -305,7 +726,7 @@ function treeSignature() {
     view: state.view,
     ph: state.projectHome,
     projects: state.projects.map((p) => [p.id, p.name, p.workdir || ""]),
-    rows: state.rows.map((r) => [r.proj_id, r.id, r.state, r.exit_code == null ? "" : r.exit_code]),
+    rows: state.rows.map((r) => [r.proj_id, r.id, r.state, r.phase || "", r.exit_code == null ? "" : r.exit_code]),
     pbusy: [...projBusyAct.entries()], // 一键启停进行中（loading 态渲染消费）
   });
 }
@@ -329,13 +750,16 @@ function renderTree() {
     const head = document.createElement("div");
     head.className = "proj-head";
     head.innerHTML = `
-      <span class="p-name"></span><span class="p-id"></span>
-      <span class="p-ws" title="" ${p.workdir ? "" : "hidden"}></span>
+      <span class="p-title">
+        <span class="p-name"></span><span class="p-id"></span>
+        <span class="p-ws" title="" ${p.workdir ? "" : "hidden"}></span>
+      </span>
       <span class="p-actions">
         <button class="p-btn" data-act="start" title="一键启动全部服务（按依赖顺序）">▶</button>
         <button class="p-btn" data-act="stop" title="一键停止全部服务（按依赖逆序）">■</button>
         <button class="p-btn" data-act="clone" title="克隆项目（含全部服务）">⧉</button>
-        <button class="p-btn" data-act="edit" title="编辑项目（名称/备注/工作空间）">✎</button>
+        <button class="p-btn" data-act="edit" title="编辑项目（ID/名称/备注/工作空间）">✎</button>
+        <button class="p-btn" data-act="term" title="打开终端（以项目工作空间为起始目录，类型取设置中的默认终端）">⌨</button>
       </span>`;
     head.querySelector(".p-name").textContent = p.name;
     head.querySelector(".p-id").textContent = `(${p.id})`;
@@ -351,17 +775,17 @@ function renderTree() {
     // 拖动排序（HTML5 DnD，委托在 #svc-tree 上）
     head.draggable = true;
     head.dataset.proj = p.id;
-    // 点击项目名（非按钮区）→ 打开项目首页
+    // 点击项目名（非按钮区）→ 打开项目首页标签页
     head.addEventListener("click", (e) => {
       if (e.target.closest(".p-btn")) return;
-      selectProject(p.id);
+      openProjectTab(p.id);
     });
     // 右键菜单与悬停按钮共用同一组动作（projMenuAct 分发）
     head.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       openProjMenu(e, p.id);
     });
-    for (const act of ["start", "stop", "clone", "edit"]) {
+    for (const act of ["start", "stop", "clone", "edit", "term"]) {
       head.querySelector(`[data-act="${act}"]`).addEventListener("click", (e) => {
         e.stopPropagation();
         projMenuAct(act, p.id);
@@ -390,7 +814,7 @@ function renderTree() {
       const row = document.createElement("div");
       row.className = "svc-row" + (state.selected === key ? " active" : "");
       const stTxt = stateText(r);
-      const stateCls = r.state === "running" ? "running" : r.state === "exited" ? "exited" : "stopped";
+      const stateCls = stateClsOf(r);
       row.innerHTML = `
         <span class="dot ${stateCls}"></span>
         <span class="row-main">
@@ -404,7 +828,7 @@ function renderTree() {
       // 拖动排序（HTML5 DnD，委托在 #svc-tree 上）
       row.draggable = true;
       row.dataset.key = key;
-      row.addEventListener("click", () => select(key));
+      row.addEventListener("click", () => openServiceTab(key));
       row.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         openSvcMenu(e, key);
@@ -438,15 +862,28 @@ function projMenuAct(act, pid) {
   }
   if (act === "vcslog") return openVcsLogFlow(pid);
   if (act === "vcsstatus") return openVcsStatusFlow(pid);
+  if (act === "term") return openProjectTerminal(pid); // term.js 提供（每次新建会话标签）
+  if (act === "del") {
+    confirmBox(`确定删除项目 "${pid}" ？项目下全部服务配置将一并删除（运行中服务会被拒绝，日志保留）。`, async () => {
+      try {
+        await invoke("delete_project", { id: pid });
+        toast(`项目 ${pid} 已删除`, false);
+        await refresh(); // 指向该项目的标签页由 closeStaleTabs 自动关闭
+      } catch (e) {
+        toast(String(e), true);
+      }
+    });
+    return;
+  }
 }
 
 function openProjMenu(e, pid) {
   menuProjId = pid;
   const menu = $("proj-menu");
-  // VCS 两项只在已绑定工作空间时可用（可用状态与数据同源）
+  // VCS 与终端两项只在已绑定工作空间时可用（可用状态与数据同源）
   const proj = state.projects.find((p) => p.id === pid);
   const bound = !!(proj && proj.workdir);
-  for (const act of ["vcslog", "vcsstatus"]) {
+  for (const act of ["vcslog", "vcsstatus", "term"]) {
     menu.querySelector(`[data-act="${act}"]`).classList.toggle("disabled", !bound);
   }
   menu.classList.remove("hidden");
@@ -492,16 +929,20 @@ function serviceRow(key) {
   return state.rows.find((r) => `${r.proj_id}/${r.id}` === key);
 }
 
-// 可用状态与顶栏一致：运行中禁用「启动/删除」，非运行中禁用「停止/重启」
-function applySvcMenuState(running) {
+// 可用状态与顶栏一致：运行中禁「启动/删除」，非运行中禁「停止/重启」；
+// 进行中（构建中/启动中）则反过来——启动/重启/删除禁用，「停止」保持可用以终止任务
+function applySvcMenuState(row) {
   const menu = $("svc-menu");
   const set = (act, dis) => menu.querySelector(`[data-act="${act}"]`).classList.toggle("disabled", dis);
-  set("start", running);
-  set("stop", !running);
-  set("restart", !running);
-  set("start-nobuild", running);
-  set("restart-nobuild", !running);
-  set("del", running);
+  const running = row?.state === "running";
+  const busy = rowBusy(row);
+  set("start", running || busy);
+  set("stop", !running && !busy);
+  set("restart", !running || busy);
+  set("start-nobuild", running || busy);
+  set("restart-nobuild", !running || busy);
+  set("build-full", running || busy);
+  set("del", running || busy);
   // 排序边界：同项目第一个禁「上移」、最后一个禁「下移」
   const key = menuSvcKey;
   const siblings = key ? state.rows.filter((r) => r.proj_id === key.split("/")[0]) : [];
@@ -514,7 +955,7 @@ function openSvcMenu(e, key) {
   closeProjMenu();
   menuSvcKey = key;
   const row = serviceRow(key);
-  applySvcMenuState(row?.state === "running");
+  applySvcMenuState(row);
   const menu = $("svc-menu");
   menu.classList.remove("hidden");
   const r = menu.getBoundingClientRect();
@@ -535,6 +976,8 @@ function svcMenuAct(act, key) {
   // 免构建入口：编译产物已就位（AI/脚本先 svc build）时省去启动前构建
   if (act === "start-nobuild") return doAction("svc_start_nobuild", "仅启动", key);
   if (act === "restart-nobuild") return doAction("svc_restart_nobuild", "仅重启", key);
+  // 强制全量构建：忽略增量构建缓存（怀疑缓存误判/产物被外部改动时用）
+  if (act === "build-full") return doAction("svc_build_full", "全量构建", key);
   if (act === "mvup" || act === "mvdown") return moveServiceFlow(key, act === "mvup" ? "up" : "down");
   if (act === "edit") return editServiceFlow(key);
   if (act === "clone") return cloneServiceFlow(key);
@@ -641,12 +1084,27 @@ $("svc-menu").addEventListener("click", (e) => {
 
 // 服务动作的统一入口：顶栏按钮 / 右键菜单 / 快捷键共用
 async function doAction(cmd, label, key = state.selected) {
-  if (!key || state.actionLock) return;
+  if (!key) return;
+  // 启动（含启动前构建）进行中时，允许「停止」打断：其余动作仍按 actionLock 串行。
+  // 取消请求不能覆盖 state.busy——原启动请求还在等待返回，finally 由它负责复位
+  const cancelling =
+    cmd === "svc_stop" && !!state.busy && state.busy.key === key && isStartCmd(state.busy.cmd);
+  if (state.actionLock && !cancelling) return;
+  if (cancelling) {
+    try {
+      const msg = await invoke("svc_stop", { key });
+      toast(msg || "已请求终止，任务正在中止…", false);
+    } catch (e) {
+      toast(`终止失败: ${e}`, true);
+    }
+    await refresh();
+    return;
+  }
   state.actionLock = true;
-  // 按钮 loading 态挂 state.busy（顶栏每 1.2s 重建 DOM，直接改 class 会被冲掉）；
-  // 含启动前构建可能耗时数分钟——置灰 + spinner 防重复触发
+  // 按钮进行中态挂 state.busy（顶栏每 1.2s 重建 DOM，直接改 class 会被冲掉）；
+  // 含启动前构建可能耗时数分钟——启动/重启置灰 + spinner，「停止」保持可用以便终止
   state.busy = { cmd, key, label };
-  renderTopbar();
+  renderServiceTopbars();
   try {
     const msg = await invoke(cmd, { key });
     toast(msg || `${label}成功`, false);
@@ -656,7 +1114,8 @@ async function doAction(cmd, label, key = state.selected) {
   } finally {
     state.actionLock = false;
     state.busy = null;
-    renderTopbar(); // 成功/失败/异常三路统一恢复按钮可用态
+    renderServiceTopbars(); // 成功/失败/异常三路统一恢复按钮可用态
+    refresh(); // 任务结束后后端 phase 已清理，立刻拉一次权威状态
   }
 }
 function editServiceFlow(key) {
@@ -668,7 +1127,7 @@ async function cloneServiceFlow(key) {
     const newKey = await invoke("clone_service", { key, newId: null });
     toast(`服务 ${key} 已克隆为 ${newKey}（默认停止）`, false);
     await refresh();
-    select(newKey);
+    openServiceTab(newKey);
   } catch (e) {
     toast(String(e), true);
   }
@@ -676,12 +1135,8 @@ async function cloneServiceFlow(key) {
 function deleteServiceFlow(key) {
   confirmBox(`确定删除服务 ${key} ？该操作只删配置，不影响项目本身。`, async () => {
     await invoke("delete_service", { key });
-    if (state.selected === key) {
-      state.selected = null;
-      state.logOffset = 0;
-      mainLogSt.count = 0;
-      ui.logBody.innerHTML = `<div class="log-placeholder">（暂无日志）</div>`;
-    }
+    const t = tabById("svc:" + key);
+    if (t) closeTab(t); // 该服务的标签页随删除关闭（DOM 与日志状态一并清理）
     toast(`服务 ${key} 已删除`, false);
     await refresh();
   });
@@ -743,19 +1198,30 @@ async function projAction(pid, cmd) {
   }
 }
 
-// ---------------- 渲染：顶栏 ----------------
-function renderTopbar() {
-  const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === state.selected);
+// ---------------- 渲染：顶栏（按服务标签页渲染） ----------------
+// 所有打开的服务标签页随 refresh 全量刷新（后台页状态徽标也保持最新，
+// 切回时无陈旧内容）；动作进行中的 loading 态同样按 tab 归属渲染。
+function renderServiceTopbars() {
+  for (const t of tabs.list) {
+    if (t.kind === "service") renderTopbar(t);
+  }
+}
+
+function renderTopbar(t) {
+  const topbar = t.page.querySelector(".topbar");
+  const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === t.key);
   if (!row) {
-    ui.topbar.innerHTML = `<div class="topbar-empty">在左侧选择一个服务，或先「＋ 项目 / ＋ 服务」</div>`;
+    topbar.innerHTML = `<div class="topbar-empty">服务不存在或已被删除</div>`;
     return;
   }
-  const key = `${row.proj_id}/${row.id}`;
-  const stCls = row.state === "running" ? "running" : row.state === "exited" ? "exited" : "stopped";
+  const key = t.key;
+  const stCls = stateClsOf(row);
+  const busy = rowBusy(row);
   const meta = [];
   if (row.state === "running" && row.pid) meta.push(`PID ${row.pid}`);
   if (row.state === "running" && row.uptime != null) meta.push(`已运行 ${fmtUptime(row.uptime)}`);
-  ui.topbar.innerHTML = "";
+  if (busy) meta.push(`${stateText(row)}，可点「停止」终止`);
+  topbar.innerHTML = "";
   const head = document.createElement("div");
   head.className = "sel-head";
   head.innerHTML = `
@@ -763,57 +1229,65 @@ function renderTopbar() {
     <span class="pill ${stCls}"></span>
     <span class="sel-meta"></span>
     <span class="sel-spacer"></span>
-    <button class="btn btn-green" id="tb-start">▶ 启动</button>
-    <button class="btn btn-danger" id="tb-stop">■ 停止</button>
-    <button class="btn btn-warn" id="tb-restart">⟳ 重启</button>
-    <button class="btn" id="tb-edit">编辑</button>
-    <button class="btn" id="tb-clone" title="克隆为副本（命令/目录/环境/端口/依赖全保留）">克隆</button>
-    <button class="btn btn-ghost" id="tb-del">删除</button>`;
+    <button class="btn btn-green tb-start">▶ 启动</button>
+    <button class="btn btn-danger tb-stop">■ 停止</button>
+    <button class="btn btn-warn tb-restart">⟳ 重启</button>
+    <button class="btn tb-edit">编辑</button>
+    <button class="btn tb-clone" title="克隆为副本（命令/目录/环境/端口/依赖全保留）">克隆</button>
+    <button class="btn btn-ghost tb-del">删除</button>`;
   head.querySelector(".sel-title").textContent = key;
   head.querySelector(".pill").textContent = stateText(row);
   head.querySelector(".sel-meta").textContent = meta.join(" · ");
-  ui.topbar.appendChild(head);
+  topbar.appendChild(head);
 
   const cmd = document.createElement("div");
   cmd.className = "sel-cmd";
   cmd.textContent = row.command;
   cmd.title = row.command;
-  ui.topbar.appendChild(cmd);
+  topbar.appendChild(cmd);
 
-  // 可用状态与右键菜单一致：运行中禁用「启动/删除」，非运行中禁用「停止/重启」
+  // 可用状态与右键菜单一致：运行中禁用「启动/删除」，非运行中禁用「停止/重启」；
+  // 进行中（构建中/启动中）时启动/重启/删除禁用，但「停止」必须可用——它触发终止
   const running = row.state === "running";
-  $("tb-start").disabled = running;
-  $("tb-stop").disabled = !running;
-  $("tb-restart").disabled = !running;
-  $("tb-del").disabled = running;
+  const tb = (cls) => head.querySelector("." + cls);
+  tb("tb-start").disabled = running || busy;
+  tb("tb-stop").disabled = !running && !busy;
+  tb("tb-restart").disabled = !running || busy;
+  tb("tb-del").disabled = running || busy;
   // 快捷键提示（与右键菜单同一套）
-  $("tb-start").title = "启动 (Ctrl+Alt+S)";
-  $("tb-stop").title = "停止 (Ctrl+Alt+X)";
-  $("tb-restart").title = "重启 (Ctrl+Alt+R)";
-  $("tb-edit").title = "编辑 (Ctrl+Alt+E)";
-  $("tb-clone").title = "克隆为副本（命令/目录/环境/端口/依赖全保留）(Ctrl+Alt+C)";
-  $("tb-del").title = "删除 (Ctrl+Alt+D)";
-  // 动作进行中（含启动前构建）：三键全禁用，触发键转 spinner + 「xx中…」。
-  // 状态挂 state.busy（渲染每 1.2s 重建 DOM，改 class 会被冲掉），doAction finally 复位
-  if (state.busy) {
-    for (const id of ["tb-start", "tb-stop", "tb-restart"]) $(id).disabled = true;
-    const b = $({
-      svc_start: "tb-start", svc_stop: "tb-stop", svc_restart: "tb-restart",
-      svc_start_nobuild: "tb-start", svc_restart_nobuild: "tb-restart",
-    }[state.busy.cmd]);
-    if (b && state.busy.key === key) {
-      b.classList.add("loading");
-      b.textContent = `${state.busy.label}中…`;
-      b.title = "执行中（含启动前构建，可能需要数分钟）…";
+  tb("tb-start").title = "启动 (Ctrl+Alt+S)";
+  tb("tb-stop").title = "停止 (Ctrl+Alt+X)";
+  tb("tb-restart").title = "重启 (Ctrl+Alt+R)";
+  tb("tb-edit").title = "编辑 (Ctrl+Alt+E)";
+  tb("tb-clone").title = "克隆为副本（命令/目录/环境/端口/依赖全保留）(Ctrl+Alt+C)";
+  tb("tb-del").title = "删除 (Ctrl+Alt+D)";
+  // 动作进行中（含启动前构建）：触发键转 spinner + 「xx中…」；「停止」保持可用，
+  // 让用户随时终止构建/启动。状态挂 state.busy（渲染每 1.2s 重建 DOM，改 class 会被冲掉）
+  if (state.busy && state.busy.key === key) {
+    const b = {
+      svc_start: "tb-start", svc_start_nobuild: "tb-start",
+      svc_restart: "tb-restart", svc_restart_nobuild: "tb-restart",
+      svc_build_full: "tb-restart",
+      svc_stop: "tb-stop",
+    }[state.busy.cmd];
+    const btn = b && tb(b);
+    if (btn) {
+      btn.classList.add("loading");
+      btn.textContent = `${state.busy.label}中…`;
+      btn.title = "执行中（含启动前构建，可能需要数分钟；可点「停止」终止）…";
+    }
+    if (isStartCmd(state.busy.cmd)) {
+      tb("tb-stop").disabled = false;
+      tb("tb-stop").title = "停止 (Ctrl+Alt+X)：终止正在进行的构建/启动";
     }
   }
 
-  $("tb-start").addEventListener("click", () => doAction("svc_start", "启动", key));
-  $("tb-stop").addEventListener("click", () => doAction("svc_stop", "停止", key));
-  $("tb-restart").addEventListener("click", () => doAction("svc_restart", "重启", key));
-  $("tb-edit").addEventListener("click", () => editServiceFlow(key));
-  $("tb-clone").addEventListener("click", () => cloneServiceFlow(key));
-  $("tb-del").addEventListener("click", () => deleteServiceFlow(key));
+  tb("tb-start").addEventListener("click", () => doAction("svc_start", "启动", key));
+  tb("tb-stop").addEventListener("click", () => doAction("svc_stop", "停止", key));
+  tb("tb-restart").addEventListener("click", () => doAction("svc_restart", "重启", key));
+  tb("tb-edit").addEventListener("click", () => editServiceFlow(key));
+  tb("tb-clone").addEventListener("click", () => cloneServiceFlow(key));
+  tb("tb-del").addEventListener("click", () => deleteServiceFlow(key));
 }
 
 // ---------------- 渲染：日志 ----------------
@@ -850,11 +1324,6 @@ function appendLinesToEl(body, lines, st, maxNodes) {
   }
 }
 
-function appendLogLines(lines) {
-  appendLinesToEl(ui.logBody, lines, mainLogSt, LOG_MAX_NODES);
-  if (ui.autoscroll.checked) ui.logBody.scrollTop = ui.logBody.scrollHeight;
-}
-
 // ---------------- 数据轮询 ----------------
 async function refresh() {
   try {
@@ -873,23 +1342,19 @@ async function refresh() {
         }
       }
     }
-    // 正在查看的项目首页：项目被删除时回退到服务视图
-    if (state.view === "project" && !state.projects.some((p) => p.id === state.projectHome)) {
-      const first = state.rows[0];
-      if (first) select(`${first.proj_id}/${first.id}`);
-      else {
-        state.view = "service";
-        state.projectHome = null;
-        restoreZoom();
-        ui.ph.hidden = true;
-        ui.topbar.classList.remove("hidden");
-        ui.logCard.classList.remove("hidden");
-      }
-    }
+    closeStaleTabs(); // 指向已删除项目/服务的标签页自动关闭
     detectStateTransitions();
     renderTree();
-    renderTopbar();
-    if (state.view === "project" && state.projectHome) renderPhLogs(state.projectHome); // 同步卡片状态徽章/按钮
+    renderTabbar(); // 服务/项目改名后标签标题即时同步（签名未变则跳过重建）
+    // 所有打开的标签页随数据刷新保持最新（后台页仅更新徽标/按钮，不重新拉日志，
+    // 切回时不重新加载）；日志增量为按活动页拉取，后台页切回后按 offset 无缝续读
+    for (const t of tabs.list) {
+      if (t.kind === "service") renderTopbar(t);
+      else if (t.kind === "project") {
+        renderProjectHomeHead(t);
+        renderPhLogs(t);
+      }
+    }
   } catch (e) {
     toast("刷新失败: " + e, true);
   }
@@ -911,80 +1376,178 @@ function detectStateTransitions() {
   }
 }
 
-async function pollLog() {
-  if (state.view === "project") return pollProjectLogs(); // 项目首页：每服务日志卡增量跟随
-  if (!state.selected) return;
+// 日志轮询：只跟活动标签页（服务页增量跟随；项目页逐服务卡跟随；
+// 终端页由 term.js 自己的轮询与事件驱动）。后台页切回时按 offset 续读，不丢行。
+function pollLog() {
+  const t = activeTab();
+  if (!t) return;
+  if (t.kind === "service") return pollSvcLog(t);
+  if (t.kind === "project") return pollProjectLogs(t);
+}
+
+async function pollSvcLog(t) {
   try {
-    const chunk = await invoke("read_log", { key: state.selected, offset: state.logOffset });
+    const chunk = await invoke("read_log", { key: t.key, offset: t.offset });
+    const body = t.page.querySelector(".log-body");
     if (chunk.offset === 0 && chunk.lines.length > 0) {
-      ui.logBody.innerHTML = ""; // 轮转重置
-      mainLogSt.count = 0;
-      mainLogSt.lastWasProgress = false;
+      body.innerHTML = ""; // 轮转重置
+      t.st.count = 0;
+      t.st.lastWasProgress = false;
     }
     if (chunk.lines.length > 0) {
-      appendLogLines(chunk.lines);
-      state.logOffset = chunk.offset;
-    } else if (chunk.offset > state.logOffset) {
-      state.logOffset = chunk.offset;
+      appendLinesToEl(body, chunk.lines, t.st, LOG_MAX_NODES);
+      t.offset = chunk.offset;
+      if (t.page.querySelector(".autoscroll").checked) body.scrollTop = body.scrollHeight;
+    } else if (chunk.offset > t.offset) {
+      t.offset = chunk.offset;
     }
   } catch (_) { /* 服务被删除等情况静默 */ }
 }
 
-// ---------------- 动作 ----------------
-// doAction 已上移至「服务右键菜单」段（顶栏/右键/快捷键共用，支持显式 key）
-
-function select(key) {
-  state.selected = key;
-  state.view = "service";
-  state.projectHome = null;
-  restoreZoom(); // 正在放大首页卡片时先还原
-  ui.ph.hidden = true;
-  ui.topbar.classList.remove("hidden");
-  ui.logCard.classList.remove("hidden");
-  state.logOffset = 0;
-  mainLogSt.count = 0;
-  mainLogSt.lastWasProgress = false;
-  ui.logBody.innerHTML = `<div class="log-placeholder">（暂无日志）</div>`;
-  renderTree();
-  renderTopbar();
-  const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === key);
-  if (row) {
-    // read_log 的 offset 语义由后端管理；选中后先拉一次全量尾部由 offset=0 开始读，
-    // 后端 read_since 在 offset=0 时会读整个文件（可能很大），因此改为由前端尾部展示：
-    // 直接调 read_log 一次拿头部不可行，这里用后端返回的行数限制由 Rust 端处理。
-    pollLogFromTail();
-  }
+// 选中服务时从尾部预热（read_since offset=0 会读整个文件，可能很大；
+// 先整读再由前端只展示最后 200 行，后续增量从返回的 offset 继续）
+async function pollSvcFromTail(t) {
+  try {
+    const chunk = await invoke("read_log", { key: t.key, offset: 0 });
+    const body = t.page.querySelector(".log-body");
+    appendLinesToEl(body, chunk.lines.slice(-200), t.st, LOG_MAX_NODES);
+    t.offset = chunk.offset;
+    const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === t.key);
+    t.page.querySelector(".log-path").textContent = row ? `data/logs/${row.proj_id}/${row.id}/svc.log` : "";
+    if (t.page.querySelector(".autoscroll").checked) body.scrollTop = body.scrollHeight;
+  } catch (_) { }
 }
 
-// ---------------- 项目首页（点击项目名打开） ----------------
-function selectProject(pid) {
-  restoreZoom(); // 换项目时先还原放大的卡片
-  state.view = "project";
-  state.projectHome = pid;
-  state.selected = null;
-  ui.ph.hidden = false;
-  ui.topbar.classList.add("hidden");
-  ui.logCard.classList.add("hidden");
-  renderTree();
-  renderProjectHome(pid);
+// ---------------- 服务标签页（顶栏 + 运行日志） ----------------
+function buildServicePage(key) {
+  const page = $("tpl-svc-page").content.firstElementChild.cloneNode(true);
+  page.dataset.tab = "svc:" + key;
+  // 清屏：仅清显示，文件与 offset 不动，后续增量照常追加
+  page.querySelector(".btn-clear-log").addEventListener("click", () => {
+    page.querySelector(".log-body").innerHTML = `<div class="log-placeholder">（已清屏，仅影响当前显示）</div>`;
+    const t = tabById("svc:" + key);
+    if (t) t.st.count = 0;
+  });
+  // 日志字号（全局生效：CSS 变量 + settings.json，本页显示值随全局刷新）
+  page.querySelector(".font-minus").addEventListener("click", () => adjustLogFont(-1));
+  page.querySelector(".font-plus").addEventListener("click", () => adjustLogFont(1));
+  page.querySelector(".font-val").textContent = clampLogFont(state.settings?.log_font_size);
+  return page;
 }
 
-function renderProjectHome(pid) {
-  const p = state.projects.find((x) => x.id === pid);
-  $("ph-title").textContent = p ? `${p.name} (${pid})` : pid;
-  const pEl = $("ph-ws");
-  if (p && p.workdir) {
-    pEl.textContent = `工作空间: ${p.workdir}`;
-    pEl.title = p.workdir;
-  } else {
-    pEl.textContent = "未绑定工作空间";
-    pEl.title = "";
-  }
-  loadPhCommits(pid);
-  loadPhChanges(pid);
+// ---------------- 项目标签页（提交历史 / 待提交变更 / 端口检测 / 服务日志卡） ----------------
+function buildProjectPage(pid) {
+  const page = $("tpl-proj-page").content.firstElementChild.cloneNode(true);
+  page.dataset.tab = "proj:" + pid;
+  const tabOf = () => tabById("proj:" + pid);
+  // 提交历史 / 待提交变更 / 端口检测的刷新按钮
+  page.querySelector(".ph-log-refresh").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) loadPhCommits(t);
+  });
+  page.querySelector(".ph-status-refresh").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) loadPhChanges(t);
+  });
+  page.querySelector(".ph-port-refresh").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) loadPhPorts(t);
+  });
+  // 列表 / 树形视图切换（勾选状态保留：复选框从 phSel 回显）
+  page.querySelector(".btn-chg-view").addEventListener("click", (e) => {
+    const t = tabOf();
+    if (!t) return;
+    t.chgView = t.chgView === "tree" ? "list" : "tree";
+    e.currentTarget.textContent = t.chgView === "tree" ? "列表" : "树形";
+    e.currentTarget.title = `当前：${t.chgView === "tree" ? "树形目录" : "平铺列表"}视图，点击切换（勾选状态保留）`;
+    renderPhChanges(t);
+  });
+  // 忽略规则：在线编辑（弹窗保存后由 btn-ig-save 回调刷新当前页）
+  page.querySelector(".btn-ig-edit").addEventListener("click", async () => {
+    const t = tabOf();
+    if (!t) return;
+    try {
+      const dto = await invoke("vcs_ignore_read", { proj: t.pid });
+      igProj = t.pid;
+      $("ig-file").textContent = dto.file;
+      $("ig-text").value = dto.content;
+      openModal("modal-ignore");
+    } catch (e) {
+      toast(String(e), true);
+    }
+  });
+  // 端口清理：一键 / 手动（输入端口号或 PID，回车等同点击）
+  page.querySelector(".btn-port-kill-all").addEventListener("click", () => {
+    const t = tabOf();
+    if (!t) return;
+    const owners = t.phPorts || [];
+    if (!owners.length) {
+      toast("本项目没有占用中的端口", true);
+      return;
+    }
+    confirmPortKill(owners, t);
+  });
+  page.querySelector(".btn-port-kill-manual").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) manualPortKill(t);
+  });
+  page.querySelector(".ph-port-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const t = tabOf();
+      if (t) manualPortKill(t);
+    }
+  });
+  // 项目终端：以项目工作空间为起始目录打开（term.js 提供，幂等复用项目会话）
+  page.querySelector(".btn-ph-term").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) openProjectTerminal(t.pid);
+  });
+  // 反向代理管理（proxy.js 提供：监听器列表/编辑 + 近期请求 + 输入补全）
+  page.querySelector(".btn-ph-proxy").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) openProxyModal(t.pid);
+  });
+  // 选择性提交（可勾选文件，Git 支持推送）
+  page.querySelector(".btn-ph-commit").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) phCommit(t, false);
+  });
+  page.querySelector(".btn-ph-commit-push").addEventListener("click", () => {
+    const t = tabOf();
+    if (t) phCommit(t, true);
+  });
+  // 变更行右键 → 排除菜单（精确 / 同名 / 同类型 / 所在目录）
+  page.querySelector(".ph-changes").addEventListener("contextmenu", (e) => {
+    const row = e.target.closest(".commit-file");
+    if (!row || !row.dataset.path) return;
+    e.preventDefault();
+    showIgMenu(e, row.dataset.path);
+  });
+  return page;
+}
+
+// 首次打开项目页时的初始化加载（切换回来不重复执行）
+function initProjectPage(t) {
+  renderProjectHomeHead(t);
+  loadPhCommits(t);
+  loadPhChanges(t);
   // 错峰：netstat+tasklist 与两次 git 子进程错开拉起，避免冷启动瞬时并发突刺
-  setTimeout(loadPhPorts, 400);
-  renderPhLogs(pid);
+  setTimeout(() => loadPhPorts(t), 400);
+  renderPhLogs(t);
+}
+
+// 页头（项目名 / 工作空间）随数据刷新同步（改名/绑定变更即时反映，无需重开页）
+function renderProjectHomeHead(t) {
+  const p = state.projects.find((x) => x.id === t.pid);
+  t.page.querySelector(".ph-title").textContent = p ? `${p.name} (${t.pid})` : t.pid;
+  const ws = t.page.querySelector(".ph-ws");
+  if (p && p.workdir) {
+    ws.textContent = `工作空间: ${p.workdir}`;
+    ws.title = p.workdir;
+  } else {
+    ws.textContent = "未绑定工作空间";
+    ws.title = "";
+  }
 }
 
 function phEmpty(text) {
@@ -1003,15 +1566,15 @@ function el(tag, text, cls) {
   return n;
 }
 
-async function loadPhPorts() {
-  const body = $("ph-ports");
+async function loadPhPorts(t) {
+  const body = t.page.querySelector(".ph-ports");
   body.innerHTML = "";
   body.appendChild(phEmpty("检测中…"));
   // 注意：不清结果区（ph-port-result）——renderPortResult 填完反馈后马上会调本函数刷新列表，
   // 在这里隐藏会瞬间抹掉刚生成的清理结果
   try {
     const owners = await invoke("list_ports");
-    renderPhPorts(owners);
+    renderPhPorts(t, owners);
   } catch (e) {
     body.innerHTML = "";
     body.appendChild(phEmpty("检测失败：" + e));
@@ -1019,8 +1582,7 @@ async function loadPhPorts() {
 }
 
 // 本项目配置的端口 → 配置它的服务 id 列表（卡片过滤与行内标注共用）
-function projectPortMap() {
-  const pid = state.projectHome;
+function projectPortMap(pid) {
   const map = new Map();
   for (const r of state.rows) {
     if (r.proj_id === pid && r.port) {
@@ -1032,16 +1594,16 @@ function projectPortMap() {
   return map;
 }
 
-function renderPhPorts(owners) {
-  const mine = projectPortMap();
+function renderPhPorts(t, owners) {
+  const mine = projectPortMap(t.pid);
   // 项目视图：只展示本项目各服务配置的端口——list_ports 仍是全量枚举
   // （netstat 一次拿全，供手动清理兜底），但渲染层按配置端口过滤，
   // 系统与无关端口不进列表；已配置但当前空闲的端口显示「空闲」行
   const owned = owners.filter((o) => mine.has(o.port));
-  state.phPorts = owned; // 一键清理只作用于展示中的占用项
-  const body = $("ph-ports");
+  t.phPorts = owned; // 一键清理只作用于展示中的占用项
+  const body = t.page.querySelector(".ph-ports");
   body.innerHTML = "";
-  const count = $("ph-port-count");
+  const count = t.page.querySelector(".ph-port-count");
   count.hidden = mine.size === 0;
   count.textContent = `占用 ${owned.length} 项 / 配置 ${mine.size} 端口`;
   if (!mine.size) {
@@ -1071,7 +1633,7 @@ function renderPhPorts(owners) {
     kill.className = "btn btn-ghost btn-sm";
     kill.textContent = "清理";
     kill.title = `强制结束 ${o.name} (PID ${o.pid})，释放端口 ${o.port}`;
-    kill.onclick = () => confirmPortKill([o]);
+    kill.onclick = () => confirmPortKill([o], t);
     row.appendChild(kill);
     body.appendChild(row);
   }
@@ -1091,19 +1653,19 @@ function renderPhPorts(owners) {
 }
 
 // 确认 → 执行清理 → 结果反馈（行内清理与一键清理共用；后端会拒绝系统保留 PID）
-function confirmPortKill(targets) {
-  const desc = [...new Map(targets.map((t) => [t.pid, t])).values()]
-    .map((t) => `${t.name}（PID ${t.pid}${t.port ? "，端口 " + t.port : ""}）`)
+function confirmPortKill(targets, t) {
+  const desc = [...new Map(targets.map((x) => [x.pid, x])).values()]
+    .map((x) => `${x.name}（PID ${x.pid}${x.port ? "，端口 " + x.port : ""}）`)
     .join("、");
   confirmBox(`确定强制结束以下进程？\n${desc}\n\n进程内未保存的数据将丢失，被清理的服务需重新启动。`, async () => {
-    await runPortKill([...new Set(targets.map((t) => t.pid))]);
+    await runPortKill([...new Set(targets.map((x) => x.pid))], t);
   });
 }
 
-async function runPortKill(pids) {
+async function runPortKill(pids, t) {
   try {
     const outcomes = await invoke("kill_pids", { pids });
-    renderPortResult(outcomes);
+    renderPortResult(t, outcomes);
     const okN = outcomes.filter((o) => o.ok).length;
     const failN = outcomes.length - okN;
     if (failN === 0) toast(`已结束 ${okN} 个进程`);
@@ -1113,8 +1675,8 @@ async function runPortKill(pids) {
   }
 }
 
-function renderPortResult(outcomes) {
-  const box = $("ph-port-result");
+function renderPortResult(t, outcomes) {
+  const box = t.page.querySelector(".ph-port-result");
   box.hidden = false;
   box.innerHTML = "";
   for (const o of outcomes) {
@@ -1122,12 +1684,12 @@ function renderPortResult(outcomes) {
       "port-result-line " + (o.ok ? "ok" : "fail"));
     box.appendChild(line);
   }
-  loadPhPorts(); // 清理后立即刷新占用列表
+  loadPhPorts(t); // 清理后立即刷新占用列表
 }
 
 // 手动清理：输入端口号或 PID——能对上当前监听端口就按端口清（可能多进程），否则按 PID 清
-async function manualPortKill() {
-  const raw = $("ph-port-input").value.trim();
+async function manualPortKill(t) {
+  const raw = t.page.querySelector(".ph-port-input").value.trim();
   if (!/^\d+$/.test(raw)) {
     toast("请输入数字端口号或 PID", true);
     return;
@@ -1142,11 +1704,11 @@ async function manualPortKill() {
   }
   const byPort = owners.filter((o) => o.port === n);
   if (byPort.length) {
-    confirmPortKill(byPort);
+    confirmPortKill(byPort, t);
     return;
   }
   const byPid = owners.find((o) => o.pid === n);
-  confirmPortKill([{ pid: n, name: byPid ? byPid.name : "未知进程", port: null }]);
+  confirmPortKill([{ pid: n, name: byPid ? byPid.name : "未知进程", port: null }], t);
 }
 
 // 提交卡片构建（项目首页与「提交历史」弹窗共用）
@@ -1182,13 +1744,13 @@ function buildCommitItem(c) {
   return item;
 }
 
-async function loadPhCommits(pid) {
-  const body = $("ph-commits");
+async function loadPhCommits(t) {
+  const body = t.page.querySelector(".ph-commits");
   body.innerHTML = "";
   body.appendChild(phEmpty("加载中…"));
   try {
-    const info = await invoke("vcs_info", { proj: pid });
-    vcsBadgeRender($("ph-vcs"), info.vcs);
+    const info = await invoke("vcs_info", { proj: t.pid });
+    vcsBadgeRender(t.page.querySelector(".ph-vcs"), info.vcs);
     if (!info.workdir) {
       body.innerHTML = "";
       body.appendChild(phEmpty("项目未绑定工作空间，可在「编辑项目」中绑定后查看"));
@@ -1199,7 +1761,7 @@ async function loadPhCommits(pid) {
       body.appendChild(phEmpty("工作目录未检测到 Git/SVN 仓库（.git 或 .svn）"));
       return;
     }
-    const commits = await invoke("vcs_log", { proj: pid, limit: 10 });
+    const commits = await invoke("vcs_log", { proj: t.pid, limit: 10 });
     body.innerHTML = "";
     if (!commits.length) {
       body.appendChild(phEmpty("仓库还没有提交记录"));
@@ -1212,80 +1774,84 @@ async function loadPhCommits(pid) {
   }
 }
 
-async function loadPhChanges(pid) {
-  const body = $("ph-changes");
+async function loadPhChanges(t) {
+  const body = t.page.querySelector(".ph-changes");
   body.innerHTML = "";
   body.appendChild(phEmpty("加载中…"));
   try {
-    const info = await invoke("vcs_info", { proj: pid });
-    state.phInfo = info;
-    state.phSel = new Set(); // 重载后勾选清空
+    const info = await invoke("vcs_info", { proj: t.pid });
+    t.phInfo = info;
+    t.phSel = new Set(); // 重载后勾选清空
     if (!info.workdir) {
       body.innerHTML = "";
       body.appendChild(phEmpty("项目未绑定工作空间，可在「编辑项目」中绑定后查看"));
-      updatePhCommitBar();
+      updatePhCommitBar(t);
       return;
     }
     if (!info.vcs) {
       body.innerHTML = "";
       body.appendChild(phEmpty("工作目录未检测到 Git/SVN 仓库（.git 或 .svn）"));
-      updatePhCommitBar();
+      updatePhCommitBar(t);
       return;
     }
-    const changes = await invoke("vcs_status", { proj: pid });
-    state.phChanges = changes; // 缓存供视图切换重渲染
-    renderPhChanges();
-    updatePhCommitBar();
+    const changes = await invoke("vcs_status", { proj: t.pid });
+    t.phChanges = changes; // 缓存供视图切换重渲染
+    renderPhChanges(t);
+    updatePhCommitBar(t);
   } catch (e) {
-    const body = $("ph-changes");
-    body.innerHTML = "";
-    body.appendChild(phEmpty(String(e)));
-    updatePhCommitBar();
+    const body2 = t.page.querySelector(".ph-changes");
+    body2.innerHTML = "";
+    body2.appendChild(phEmpty(String(e)));
+    updatePhCommitBar(t);
   }
 }
 
-// ---------------- 待提交变更渲染（列表 / 树形双视图） ----------------
-const chgCollapse = new Map(); // 树形视图的目录折叠状态：dirPath -> true
+// ---------------- 待提交变更渲染（列表 / 树形双视图，按项目标签页隔离） ----------------
 
-/// 构建单行（文件或目录）：复选框勾选状态与 phSel 联动
-function chgRow(path, label, action, vcs, isDir) {
+/// 构建单行（文件或目录）：复选框勾选状态与该页 phSel 联动
+function chgRow(t, path, label, action, vcs, isDir) {
   const row = document.createElement("div");
   row.className = "commit-file" + (isDir ? " chg-dir" : "");
   row.dataset.path = path; // 右键排除用
+  const act = action || " ";
+  // ★ 先拼行内容再前插复选框：innerHTML += 会重建子节点，把复选框上已绑的
+  //   change 监听器一并冲掉（v1.0.9 存量缺陷：文件行勾选不更新 phSel，仅目录
+  //   批量勾选因在行外补绑而幸存）
+  row.innerHTML = `<span class="chg-act ${chgActCls(act)}"></span><span class="chg-path"></span>`;
+  if (isDir) row.querySelector(".chg-act").className = "chg-act"; // 目录行是折叠箭头，用中性色
+  row.querySelector(".chg-act").textContent = isDir ? "▸" : act;
+  row.querySelector(".chg-path").textContent = label;
   const cb = document.createElement("input");
   cb.type = "checkbox";
   cb.className = "ph-chk";
   cb.dataset.path = path;
-  cb.checked = state.phSel.has(path);
+  cb.checked = t.phSel.has(path);
   // SVN 未纳管/外部/丢失文件无法直接提交，禁勾选并说明
   const svnUncommittable = vcs === "svn" && ["?", "!", "X", "~"].includes(action);
   cb.disabled = svnUncommittable;
   if (svnUncommittable) cb.title = "该条目 SVN 无法直接提交（未纳管等），需先 svn add 或处理";
-  cb.addEventListener("change", () => onPhCheckChange(cb));
-  row.appendChild(cb);
-  const act = action || " ";
-  row.innerHTML += `<span class="chg-act ${chgActCls(act)}"></span><span class="chg-path"></span>`;
-  if (isDir) row.querySelector(".chg-act").className = "chg-act"; // 目录行是折叠箭头，用中性色
-  row.querySelector(".chg-act").textContent = isDir ? "▸" : act;
-  row.querySelector(".chg-path").textContent = label;
+  // 文件行绑定单行勾选；目录行由 renderChgTree 补绑「批量勾选子树」处理器（单一职责，
+  // 双绑会让目录 path 本身混入 phSel 形成脏条目）
+  if (!isDir) cb.addEventListener("change", () => onPhCheckChange(t, cb));
+  row.insertBefore(cb, row.firstChild);
   return row;
 }
 
-function renderPhChanges() {
-  const body = $("ph-changes");
-  const vcs = state.phInfo?.vcs;
+function renderPhChanges(t) {
+  const body = t.page.querySelector(".ph-changes");
+  const vcs = t.phInfo?.vcs;
   body.innerHTML = "";
-  if (!state.phChanges.length) {
+  if (!t.phChanges.length) {
     body.appendChild(phEmpty("工作区干净，没有待提交的变更"));
-    updatePhCommitBar();
+    updatePhCommitBar(t);
     return;
   }
-  if (state.chgView === "tree") {
-    renderChgTree(body, buildChgTree(state.phChanges), "", vcs);
+  if (t.chgView === "tree") {
+    renderChgTree(t, body, buildChgTree(t.phChanges), "", vcs);
   } else {
-    for (const f of state.phChanges) body.appendChild(chgRow(f.path, f.path, f.action, vcs, false));
+    for (const f of t.phChanges) body.appendChild(chgRow(t, f.path, f.path, f.action, vcs, false));
   }
-  updatePhCommitBar();
+  updatePhCommitBar(t);
 }
 
 /// 变更路径 → 目录树：{dirs: Map(name, node), files: [{name, path, action}]}
@@ -1311,81 +1877,46 @@ function collectChgPaths(node, out) {
   return out;
 }
 
-function renderChgTree(container, node, prefix, vcs) {
+function renderChgTree(t, container, node, prefix, vcs) {
   for (const [name, sub] of [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const dirPath = prefix ? `${prefix}/${name}` : name;
     const all = collectChgPaths(sub, []);
-    const selected = all.filter((p) => state.phSel.has(p)).length;
-    const row = chgRow(dirPath, name + "/", "", vcs, true);
+    const selected = all.filter((p) => t.phSel.has(p)).length;
+    const row = chgRow(t, dirPath, name + "/", "", vcs, true);
     const cb = row.querySelector(".ph-chk");
     cb.checked = selected === all.length;
     cb.indeterminate = selected > 0 && selected < all.length;
     // 目录勾选 = 批量选中/取消其下全部文件（含子目录）
     cb.addEventListener("change", () => {
       for (const p of all) {
-        if (cb.checked) state.phSel.add(p);
-        else state.phSel.delete(p);
+        if (cb.checked) t.phSel.add(p);
+        else t.phSel.delete(p);
       }
-      renderPhChanges(); // 子项复选框状态同步（折叠态也一致）
+      renderPhChanges(t); // 子项复选框状态同步（折叠态也一致）
     });
     // 状态徽标列显示折叠箭头；整行点击折叠/展开（勾选框除外）
-    row.querySelector(".chg-act").textContent = chgCollapse.get(dirPath) ? "▸" : "▾";
+    row.querySelector(".chg-act").textContent = t.chgCollapse.get(dirPath) ? "▸" : "▾";
     row.addEventListener("click", (e) => {
       if (e.target.closest(".ph-chk")) return;
-      chgCollapse.set(dirPath, !chgCollapse.get(dirPath));
-      renderPhChanges();
+      t.chgCollapse.set(dirPath, !t.chgCollapse.get(dirPath));
+      renderPhChanges(t);
     });
     container.appendChild(row);
     const kids = document.createElement("div");
     kids.style.paddingLeft = "16px";
-    if (chgCollapse.get(dirPath)) kids.hidden = true;
-    renderChgTree(kids, sub, dirPath, vcs);
+    if (t.chgCollapse.get(dirPath)) kids.hidden = true;
+    renderChgTree(t, kids, sub, dirPath, vcs);
     container.appendChild(kids);
   }
   for (const f of [...node.files].sort((a, b) => a.name.localeCompare(b.name))) {
-    container.appendChild(chgRow(f.path, f.name, f.action, vcs, false));
+    container.appendChild(chgRow(t, f.path, f.name, f.action, vcs, false));
   }
 }
 
-$("btn-chg-view").addEventListener("click", (e) => {
-  state.chgView = state.chgView === "tree" ? "list" : "tree";
-  e.currentTarget.textContent = state.chgView === "tree" ? "列表" : "树形";
-  e.currentTarget.title = `当前：${state.chgView === "tree" ? "树形目录" : "平铺列表"}视图，点击切换（勾选状态保留）`;
-  renderPhChanges(); // 勾选状态保留：复选框从 phSel 回显
-});
-
-$("ph-log-refresh").addEventListener("click", () => state.projectHome && loadPhCommits(state.projectHome));
-$("ph-status-refresh").addEventListener("click", () => state.projectHome && loadPhChanges(state.projectHome));
-// 端口检测：刷新 / 一键清理 / 手动清理（输入端口号或 PID，回车等同点击）
-$("ph-port-refresh").addEventListener("click", loadPhPorts);
-$("btn-port-kill-all").addEventListener("click", () => {
-  const owners = state.phPorts || [];
-  if (!owners.length) {
-    toast("本项目没有占用中的端口", true);
-    return;
-  }
-  confirmPortKill(owners);
-});
-$("btn-port-kill-manual").addEventListener("click", manualPortKill);
-$("ph-port-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") manualPortKill();
-});
-
 // ---------------- 忽略规则：在线编辑 + 右键快速排除 ----------------
+// 「忽略规则」按钮的打开入口在各项目页内（buildProjectPage），
+// 此处仅保留保存回调与右键排除菜单（全局弹窗层）
 let igProj = null; // 编辑器当前针对的项目
-
-$("btn-ig-edit").addEventListener("click", async () => {
-  if (!state.projectHome) return;
-  try {
-    const dto = await invoke("vcs_ignore_read", { proj: state.projectHome });
-    igProj = dto.proj;
-    $("ig-file").textContent = dto.file;
-    $("ig-text").value = dto.content;
-    openModal("modal-ignore");
-  } catch (e) {
-    toast(String(e), true);
-  }
-});
 
 $("btn-ig-save").addEventListener("click", async () => {
   if (!igProj) return;
@@ -1393,7 +1924,8 @@ $("btn-ig-save").addEventListener("click", async () => {
     await invoke("vcs_ignore_save", { proj: igProj, content: $("ig-text").value });
     closeModal("modal-ignore");
     toast("忽略规则已保存并生效", false);
-    loadPhChanges(igProj); // 立即按新规则刷新列表
+    const t = tabById("proj:" + igProj);
+    if (t) loadPhChanges(t); // 立即按新规则刷新对应项目页
   } catch (e) {
     toast(`保存失败: ${e}`, true);
   }
@@ -1442,42 +1974,40 @@ function showIgMenu(e, path) {
   menu.style.top = Math.min(e.clientY, innerHeight - mh - 8) + "px";
 }
 async function excludeByPattern(pattern) {
-  if (!state.projectHome) return;
+  const t = activeTab();
+  if (!t || t.kind !== "project") return;
   try {
-    toast(await invoke("vcs_ignore_exclude", { proj: state.projectHome, pattern }), false);
-    loadPhChanges(state.projectHome); // 立即生效：命中条目从列表消失
+    toast(await invoke("vcs_ignore_exclude", { proj: t.pid, pattern }), false);
+    loadPhChanges(t); // 立即生效：命中条目从列表消失
   } catch (e) {
     toast(String(e), true);
   }
 }
 
-$("ph-changes").addEventListener("contextmenu", (e) => {
-  const row = e.target.closest(".commit-file");
-  if (!row || !row.dataset.path) return;
-  e.preventDefault();
-  showIgMenu(e, row.dataset.path);
-});
-
-// ---------------- 项目首页：每服务一张日志卡（含启动/停止/重启） ----------------
-function phLogCard(key) {
-  // 放大中的卡片在 #ph-zoom 遮罩层里（不在 #ph-logs）：一并查找，
+// ---------------- 项目页：每服务一张日志卡（含启动/停止/重启） ----------------
+function phLogCard(t, key) {
+  // 放大中的卡片在 #ph-zoom 遮罩层里（不在本页 .ph-logs）：一并查找，
   // 否则放大期间 renderPhLogs 会误判「无卡」而重建，还原后出现重复卡片
   const sel = `[data-key="${CSS.escape(key)}"]`;
-  return document.querySelector(`#ph-logs ${sel}, #ph-zoom ${sel}`);
+  return document.querySelector(`#ph-zoom ${sel}`) || t.page.querySelector(sel);
 }
+
+const PH_LOG_MAX = 400; // 项目页每服务日志卡片的最大节点数
 
 function updatePhLogCard(card, r) {
   const pill = card.querySelector(".pill");
   const running = r.state === "running";
-  pill.className = `pill ${running ? "running" : r.state === "exited" ? "exited" : "stopped"}`;
+  const busy = rowBusy(r);
+  pill.className = `pill ${stateClsOf(r)}`;
   pill.textContent = stateText(r);
-  // 与顶栏同一套守卫：运行中禁「启动」，非运行中禁「停止/重启」
-  card.querySelector('[data-act="start"]').disabled = running;
-  card.querySelector('[data-act="stop"]').disabled = !running;
-  card.querySelector('[data-act="restart"]').disabled = !running;
+  // 与顶栏同一套守卫：运行中禁「启动」，非运行中禁「停止/重启」；
+  // 进行中（构建中/启动中）把「停止」放出来用于终止任务
+  card.querySelector('[data-act="start"]').disabled = running || busy;
+  card.querySelector('[data-act="stop"]').disabled = !running && !busy;
+  card.querySelector('[data-act="restart"]').disabled = !running || busy;
 }
 
-function buildPhLogCard(r) {
+function buildPhLogCard(t, r) {
   const key = `${r.proj_id}/${r.id}`;
   const card = document.createElement("div");
   card.className = "ph-log-card";
@@ -1504,7 +2034,7 @@ function buildPhLogCard(r) {
   // 自动滚动暂停/恢复
   const scrollBtn = head.querySelector(".ph-btn-scroll");
   scrollBtn.addEventListener("click", () => {
-    const st = state.phLogSt.get(key);
+    const st = t.phLogSt.get(key);
     if (!st) return;
     st.autoscroll = !st.autoscroll;
     scrollBtn.textContent = st.autoscroll ? "⏸ 滚动" : "▶ 滚动";
@@ -1513,7 +2043,7 @@ function buildPhLogCard(r) {
   });
   // 清屏（仅清显示，文件与 offset 不动，后续增量照常追加）
   head.querySelector(".ph-btn-clear").addEventListener("click", () => {
-    const st = state.phLogSt.get(key);
+    const st = t.phLogSt.get(key);
     body.innerHTML = `<div class="log-placeholder">（已清屏，仅影响当前显示）</div>`;
     if (st) {
       st.count = 0;
@@ -1523,13 +2053,13 @@ function buildPhLogCard(r) {
   return card;
 }
 
-// 同步首页日志卡与最新服务列表（只增删/更新，不重建既有卡，避免悬停闪烁）
-function renderPhLogs(pid) {
-  const wrap = $("ph-logs");
-  const svcs = state.rows.filter((r) => r.proj_id === pid);
+// 同步项目页日志卡与最新服务列表（只增删/更新，不重建既有卡，避免悬停闪烁）
+function renderPhLogs(t) {
+  const wrap = t.page.querySelector(".ph-logs");
+  const svcs = state.rows.filter((r) => r.proj_id === t.pid);
   if (!svcs.length) {
     wrap.innerHTML = "";
-    state.phLogSt.clear();
+    t.phLogSt.clear();
     wrap.appendChild(phEmpty("该项目还没有服务，可在左侧「＋ 服务」添加"));
     return;
   }
@@ -1537,37 +2067,37 @@ function renderPhLogs(pid) {
   for (const r of svcs) {
     const key = `${r.proj_id}/${r.id}`;
     seen.add(key);
-    let card = phLogCard(key);
+    let card = phLogCard(t, key);
     if (!card) {
       // 首次打开过占位（空态提示）则清掉
       if (!wrap.querySelector(".ph-log-card")) wrap.innerHTML = "";
-      card = buildPhLogCard(r);
+      card = buildPhLogCard(t, r);
       wrap.appendChild(card);
-      state.phLogSt.set(key, { count: 0, lastWasProgress: false, offset: 0, autoscroll: true });
-      loadPhSvcTail(key);
+      t.phLogSt.set(key, { count: 0, lastWasProgress: false, offset: 0, autoscroll: true });
+      loadPhSvcTail(t, key);
     }
     updatePhLogCard(card, r);
   }
-  // 放大中的卡片不在 #ph-logs 内：其服务被删时先还原，让下面的清理循环接管
+  // 放大中的卡片不在 .ph-logs 内：其服务被删时先还原，让下面的清理循环接管
   const zoomedCard = document.querySelector("#ph-zoom .zoomed");
   if (zoomedCard && zoomedCard.classList.contains("ph-log-card") && !seen.has(zoomedCard.dataset.key)) {
     restoreZoom();
   }
   for (const card of [...wrap.children]) {
     if (card.classList.contains("ph-log-card") && !seen.has(card.dataset.key)) {
-      state.phLogSt.delete(card.dataset.key);
+      t.phLogSt.delete(card.dataset.key);
       card.remove();
     }
   }
 }
 // 卡片放大/还原逻辑在 zoom-card.js（独立文件，restoreZoom 为全局函数）
 
-async function loadPhSvcTail(key) {
-  const st = state.phLogSt.get(key);
+async function loadPhSvcTail(t, key) {
+  const st = t.phLogSt.get(key);
   if (!st) return;
   try {
     const chunk = await invoke("read_log", { key, offset: 0 });
-    const card = phLogCard(key);
+    const card = phLogCard(t, key);
     if (!card) return;
     const body = card.querySelector(".ph-log-body");
     // 后端返回整个文件；为避免大文件，前端只展示最后 200 行
@@ -1577,13 +2107,13 @@ async function loadPhSvcTail(key) {
   } catch (_) { /* 服务刚删/日志不存在时静默 */ }
 }
 
-// 首页打开期间：逐服务增量跟随日志
-async function pollProjectLogs() {
-  if (!state.projectHome) return;
-  for (const [key, st] of state.phLogSt) {
+// 项目页打开期间：逐服务增量跟随日志（页在后台时暂停，切回按 offset 无缝续读）
+async function pollProjectLogs(t) {
+  if (!t.page.isConnected) return;
+  for (const [key, st] of t.phLogSt) {
     try {
       const chunk = await invoke("read_log", { key, offset: st.offset });
-      const card = phLogCard(key);
+      const card = phLogCard(t, key);
       if (!card) continue;
       const body = card.querySelector(".ph-log-body");
       if (chunk.offset === 0 && chunk.lines.length > 0) {
@@ -1601,65 +2131,49 @@ async function pollProjectLogs() {
   }
 }
 
-// ---------------- 项目首页：待提交变更勾选与选择性提交 ----------------
-function updatePhCommitBar() {
-  const info = state.phInfo;
-  const bar = $("ph-commit-bar");
+// ---------------- 项目页：待提交变更勾选与选择性提交 ----------------
+function updatePhCommitBar(t) {
+  const info = t.phInfo;
+  const bar = t.page.querySelector(".ph-commit-bar");
   const show = !!(info && info.workdir && info.vcs);
   bar.hidden = !show;
-  const count = $("ph-sel-count");
-  count.hidden = !show || state.phSel.size === 0;
-  count.textContent = `已选 ${state.phSel.size}`;
-  const has = state.phSel.size > 0;
-  $("btn-ph-commit").disabled = !has;
-  $("btn-ph-commit-push").disabled = !has;
+  const count = t.page.querySelector(".ph-sel-count");
+  count.hidden = !show || t.phSel.size === 0;
+  count.textContent = `已选 ${t.phSel.size}`;
+  const has = t.phSel.size > 0;
+  t.page.querySelector(".btn-ph-commit").disabled = !has;
+  t.page.querySelector(".btn-ph-commit-push").disabled = !has;
   // SVN 无推送概念：禁用并说明
   const svn = info && info.vcs === "svn";
-  $("btn-ph-commit-push").title = svn ? "SVN 没有推送概念，点击等同「提交」" : "提交选中文件后推送到远程";
+  t.page.querySelector(".btn-ph-commit-push").title = svn ? "SVN 没有推送概念，点击等同「提交」" : "提交选中文件后推送到远程";
 }
 
-function onPhCheckChange(cb) {
-  if (cb.checked) state.phSel.add(cb.dataset.path);
-  else state.phSel.delete(cb.dataset.path);
-  updatePhCommitBar();
+function onPhCheckChange(t, cb) {
+  if (cb.checked) t.phSel.add(cb.dataset.path);
+  else t.phSel.delete(cb.dataset.path);
+  updatePhCommitBar(t);
 }
 
-async function phCommit(push) {
-  const pid = state.projectHome;
+async function phCommit(t, push) {
+  const pid = t.pid;
   if (!pid) return;
-  const msg = $("ph-commit-msg").value.trim();
+  const msgInput = t.page.querySelector(".ph-commit-msg");
+  const msg = msgInput.value.trim();
   if (!msg) { toast("请先填写提交信息", true); return; }
-  if (state.phSel.size === 0) { toast("请先勾选要提交的文件", true); return; }
-  const files = [...state.phSel];
-  $("btn-ph-commit").disabled = true;
-  $("btn-ph-commit-push").disabled = true;
+  if (t.phSel.size === 0) { toast("请先勾选要提交的文件", true); return; }
+  const files = [...t.phSel];
+  t.page.querySelector(".btn-ph-commit").disabled = true;
+  t.page.querySelector(".btn-ph-commit-push").disabled = true;
   try {
     const summary = await invoke("vcs_commit", { proj: pid, files, message: msg, push });
     toast(`提交完成：${summary}`, false);
-    $("ph-commit-msg").value = "";
-    state.phSel = new Set();
-    await Promise.all([loadPhChanges(pid), loadPhCommits(pid)]);
+    msgInput.value = "";
+    t.phSel = new Set();
+    await Promise.all([loadPhChanges(t), loadPhCommits(t)]);
   } catch (e) {
     toast(`提交失败: ${e}`, true);
-    updatePhCommitBar(); // 恢复按钮可用性
+    updatePhCommitBar(t); // 恢复按钮可用性
   }
-}
-$("btn-ph-commit").addEventListener("click", () => phCommit(false));
-$("btn-ph-commit-push").addEventListener("click", () => phCommit(true));
-
-// 选中服务时从尾部预热（读全文件末尾由 read_since offset=语义处理：传 0 会全读，
-// 所以这里先取文件大小再倒退 16KB）
-async function pollLogFromTail() {
-  try {
-    const chunk = await invoke("read_log", { key: state.selected, offset: 0 });
-    // 后端返回整个文件；为避免大文件，前端只展示最后 200 行
-    const lines = chunk.lines.slice(-200);
-    appendLogLines(lines);
-    state.logOffset = chunk.offset;
-    ui.logPath.textContent = "";
-    const row = state.rows.find((r) => `${r.proj_id}/${r.id}` === state.selected);
-    if (row) ui.logPath.textContent = `data/logs/${row.proj_id}/${row.id}/svc.log`;
-  } catch (_) { }
 }
 
 // ---------------- 弹窗通用 ----------------
@@ -1695,7 +2209,8 @@ function openProjectModal(proj) {
   projEditId = proj ? proj.id : null;
   $("proj-modal-title").textContent = proj ? "编辑项目" : "添加项目";
   $("f-proj-id").value = proj ? proj.id : "";
-  $("f-proj-id").disabled = !!proj; // id 不可变
+  // ID 可改：后端校验重名/格式，项目内有运行中服务时拒绝
+  $("f-proj-id").disabled = false;
   $("f-proj-name").value = proj ? proj.name : "";
   $("f-proj-remark").value = proj ? proj.remark : "";
   // 工作空间：新建/编辑都支持。编辑=回显 + 绑定/解除按钮；新建=填写路径，保存时绑定
@@ -1878,8 +2393,10 @@ $("btn-proj-save").addEventListener("click", async () => {
   const wd = $("f-proj-workdir").value.trim();
   try {
     if (projEditId) {
-      await invoke("edit_project", { id: projEditId, name, remark });
-      toast(`项目 "${projEditId}" 已更新`, false);
+      const newId = $("f-proj-id").value.trim();
+      const renamed = !!newId && newId !== projEditId;
+      await invoke("edit_project", { id: projEditId, newId: renamed ? newId : null, name, remark });
+      toast(renamed ? `项目 "${projEditId}" 已改名为 "${newId}"` : `项目 "${projEditId}" 已更新`, false);
     } else {
       const id = $("f-proj-id").value;
       const info = await invoke("add_project", { id, name, remark, workdir: wd || null });
@@ -2423,12 +2940,6 @@ $("btn-add-service").addEventListener("click", () => {
   openServiceModal(null, false);
 });
 
-// ---------------- 日志工具栏 ----------------
-$("btn-clear-log").addEventListener("click", () => {
-  ui.logBody.innerHTML = `<div class="log-placeholder">（已清屏，仅影响当前显示）</div>`;
-  mainLogSt.count = 0;
-});
-
 // ---------------- 启动 ----------------
 async function init() {
   try {
@@ -2446,21 +2957,28 @@ async function init() {
       $("upd-cur").textContent = `v${v}`;
     })
     .catch(() => {});
-  // 默认显示首页：有项目则打开第一个项目的首页，否则回退服务视图
+  // 默认打开首页标签页：有项目则打开第一个项目的首页，否则回退到第一个服务页
   if (state.projects.length > 0) {
-    selectProject(state.projects[0].id);
+    openProjectTab(state.projects[0].id);
   } else if (state.rows.length > 0) {
-    select(`${state.rows[0].proj_id}/${state.rows[0].id}`);
+    openServiceTab(`${state.rows[0].proj_id}/${state.rows[0].id}`);
   }
   setInterval(refresh, 1200);
   setInterval(pollLog, 500);
   setupWebViewWatchdog();
-  // 启动静默检查更新：发现新版本 → 版本号旁挂红点并提示一次（失败静默）
+  // 启动静默检查更新：已暂存 → 恢复左下角提醒条；发现新版本 → 挂红点并自动后台预下载，
+  // 就绪后左下角提示重启替换（失败静默，红点保留可经版本号手动重试）
+  invoke("update_staged")
+    .then((v) => { if (v) showReadyBar(v); })
+    .catch(() => {});
   invoke("check_update")
     .then((u) => {
       latestUpdate = u;
       setUpdDot(u.has_update);
-      if (u.has_update) toast(`发现新版本 v${u.latest}，点击左下角版本号查看`, false);
+      if (u.has_update) {
+        toast(`发现新版本 v${u.latest}，正在自动下载…`, false);
+        startBgPrepare();
+      }
     })
     .catch(() => {});
 }

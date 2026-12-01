@@ -33,6 +33,7 @@
       <div class="side-actions">
         <button class="btn btn-ghost" id="btn-add-project" title="新增项目">＋ 项目</button>
         <button class="btn btn-ghost" id="btn-add-service" title="新增服务">＋ 服务</button>
+        <button class="btn btn-ghost btn-icon" id="btn-term" title="终端会话（CMD / PowerShell / Bash）">⌨</button>
         <button class="btn btn-ghost btn-icon" id="btn-settings" title="设置">⚙</button>
       </div>
       <nav id="svc-tree" class="svc-tree"></nav>
@@ -42,79 +43,128 @@
     </aside>
 
     <main class="main">
-      <header class="topbar" id="topbar">
-        <div class="topbar-empty">在左侧选择一个服务，或先「＋ 项目 / ＋ 服务」</div>
-      </header>
+      <!-- 多标签页栏：服务页 / 项目首页 / 终端页共用一套标签组件 -->
+      <div class="tabbar" id="tabbar"></div>
 
-      <!-- 项目首页：点击项目名打开（提交历史 / 待提交变更 / 各服务运行日志卡）；用 hidden 属性显隐 -->
-      <section class="project-home" id="project-home" hidden>
+      <!-- 标签页宿主：每个标签页一份持久 DOM，切换只切 hidden（状态/滚动/输入全保留） -->
+      <div class="page-host" id="page-host">
+        <div class="main-empty" id="main-empty" hidden>
+          <div class="main-empty-inner">
+            <div class="main-empty-ico">⌘</div>
+            <div>在左侧选择一个服务或项目即可打开标签页</div>
+            <div class="main-empty-sub">多个标签页可同时保持打开，随时切换、互不干扰</div>
+          </div>
+        </div>
+
+        <!-- 终端会话页：DOM 常驻（会话输出缓冲在页内），仅随标签显隐 -->
+        <section class="log-card term-card" id="term-card" hidden>
+          <div class="term-tabs" id="term-tabs"></div>
+          <div class="term-toolbar">
+            <span class="term-info" id="term-info"></span>
+            <span class="term-spacer"></span>
+            <button class="btn btn-ghost btn-sm" id="btn-term-new" title="新建终端会话">＋ 新建会话</button>
+            <button class="btn btn-ghost btn-sm" id="btn-term-edit" title="编辑当前会话（名称/类型/工作目录）">编辑</button>
+            <button class="btn btn-ghost btn-sm" id="btn-term-close" title="关闭当前会话（执行中须先中断）">关闭会话</button>
+            <label class="chk"><input type="checkbox" id="term-autoscroll" checked /> 自动滚动</label>
+            <button class="btn btn-ghost btn-sm" id="btn-term-clear" title="清空当前会话输出（保留会话）">清屏</button>
+          </div>
+          <div class="log-body term-out" id="term-out">
+            <div class="log-placeholder" id="term-placeholder">（尚无终端会话：点击「＋ 新建会话」，选择终端类型后提交命令）</div>
+          </div>
+          <div class="term-status" id="term-status" hidden></div>
+        <div class="term-inputbar" id="term-inputbar">
+          <span class="term-prompt mono" id="term-prompt"></span>
+          <div class="term-input-wrap">
+            <input id="term-input" class="term-input" spellcheck="false" autocomplete="off" placeholder="输入命令后回车执行（↑/↓ 翻本会话命令历史，Ctrl+Enter 转多行）" />
+            <textarea id="term-area" class="term-input term-area hidden" rows="3" spellcheck="false" placeholder="多行编辑：Enter 换行，Ctrl+Enter 提交执行，Esc 返回行内模式"></textarea>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-term-multi" title="切换 行内 / 多行 编辑模式（快捷键 Ctrl+Enter，多行内 Esc 返回）">¶ 多行</button>
+          <button class="btn btn-primary btn-sm" id="btn-term-run">运行</button>
+          <button class="btn btn-danger btn-sm hidden" id="btn-term-kill" title="终止正在执行的命令（整棵进程树）">■ 中断</button>
+        </div>
+        </section>
+      </div>
+
+      <!-- 卡片放大遮罩（放大卡片的宿主，点空白/Esc 还原） -->
+      <div id="ph-zoom" class="ph-zoom-overlay hidden"></div>
+    </main>
+  </div>
+
+  <!-- 服务页模板：顶栏 + 运行日志（每个服务标签页实例化一份） -->
+  <template id="tpl-svc-page">
+    <div class="page" data-kind="service">
+      <header class="topbar"></header>
+      <section class="log-card">
+        <div class="log-head">
+          <span class="log-title">运行日志</span>
+          <label class="chk"><input type="checkbox" class="autoscroll" checked /> 自动滚动</label>
+          <span class="font-ctl" title="日志字号（10~24px，对主面板与首页卡片同时生效）">
+            <button class="btn btn-ghost btn-sm font-minus" title="减小日志字号">A−</button>
+            <span class="font-val">13</span>
+            <button class="btn btn-ghost btn-sm font-plus" title="增大日志字号">A＋</button>
+          </span>
+          <button class="btn btn-ghost btn-sm btn-clear-log" title="清屏（仅影响当前显示）">清屏</button>
+          <span class="log-path"></span>
+        </div>
+        <div class="log-body">
+          <div class="log-placeholder">（暂无日志）</div>
+        </div>
+      </section>
+    </div>
+  </template>
+
+  <!-- 项目首页模板：提交历史 / 待提交变更 / 端口检测 / 各服务日志卡（每个项目标签页实例化一份） -->
+  <template id="tpl-proj-page">
+    <div class="page" data-kind="project">
+      <section class="project-home">
         <header class="ph-head">
-          <span class="ph-title" id="ph-title"></span>
-          <span class="vcs-badge" id="ph-vcs" hidden></span>
-          <span class="ph-ws" id="ph-ws" title=""></span>
+          <span class="ph-title"></span>
+          <span class="vcs-badge ph-vcs" hidden></span>
+          <span class="ph-ws" title=""></span>
           <span class="ph-spacer"></span>
+          <button class="btn btn-ghost btn-sm btn-ph-term" title="在项目工作空间目录打开终端（默认终端类型可在设置中修改）">⌨ 项目终端</button>
         </header>
         <div class="ph-grid">
           <div class="ph-card">
             <div class="ph-card-head"><span>提交历史</span>
-              <button class="btn btn-ghost btn-sm" id="ph-log-refresh" title="重新加载提交历史">刷新</button>
+              <button class="btn btn-ghost btn-sm ph-log-refresh" title="重新加载提交历史">刷新</button>
               <button class="btn btn-ghost btn-sm" data-zoom title="放大 / 还原（Esc 也可还原）">⛶</button>
             </div>
-            <div class="ph-body" id="ph-commits"><div class="ph-empty">（加载中…）</div></div>
+            <div class="ph-body ph-commits"><div class="ph-empty">（加载中…）</div></div>
           </div>
           <div class="ph-card">
             <div class="ph-card-head"><span>待提交变更</span>
-              <span class="ph-sel-count" id="ph-sel-count" hidden></span>
-              <button class="btn btn-ghost btn-sm" id="btn-chg-view" title="切换 列表 / 树形 目录视图（勾选状态保留）">树形</button>
-              <button class="btn btn-ghost btn-sm" id="btn-ig-edit" title="查看 / 编辑忽略规则文件（右键文件行也可快速排除）">忽略规则</button>
-              <button class="btn btn-ghost btn-sm" id="ph-status-refresh" title="重新加载变更列表">刷新</button>
+              <span class="ph-sel-count" hidden></span>
+              <button class="btn btn-ghost btn-sm btn-chg-view" title="切换 列表 / 树形 目录视图（勾选状态保留）">树形</button>
+              <button class="btn btn-ghost btn-sm btn-ig-edit" title="查看 / 编辑忽略规则文件（右键文件行也可快速排除）">忽略规则</button>
+              <button class="btn btn-ghost btn-sm ph-status-refresh" title="重新加载变更列表">刷新</button>
               <button class="btn btn-ghost btn-sm" data-zoom title="放大 / 还原（Esc 也可还原）">⛶</button>
             </div>
-            <div class="ph-body" id="ph-changes"><div class="ph-empty">（加载中…）</div></div>
-            <div class="ph-commit-bar" id="ph-commit-bar" hidden>
-              <input id="ph-commit-msg" placeholder="提交信息（必填）" />
-              <button class="btn btn-ghost btn-sm" id="btn-ph-commit" title="仅提交选中的文件">提交</button>
-              <button class="btn btn-primary btn-sm" id="btn-ph-commit-push" title="提交选中文件后推送到远程（Git）">提交并推送</button>
+            <div class="ph-body ph-changes"><div class="ph-empty">（加载中…）</div></div>
+            <div class="ph-commit-bar" hidden>
+              <input class="ph-commit-msg" placeholder="提交信息（必填）" />
+              <button class="btn btn-ghost btn-sm btn-ph-commit" title="仅提交选中的文件">提交</button>
+              <button class="btn btn-primary btn-sm btn-ph-commit-push" title="提交选中文件后推送到远程（Git）">提交并推送</button>
             </div>
           </div>
         </div>
         <!-- 端口检测：只检测本项目各服务配置的端口（占用显示端口号/进程/PID，空闲端口单列一行），支持一键与手动清理 -->
         <div class="ph-card ph-ports-card">
           <div class="ph-card-head"><span>端口检测</span>
-            <span class="ph-sel-count" id="ph-port-count" hidden></span>
+            <span class="ph-sel-count ph-port-count" hidden></span>
             <span class="ph-spacer"></span>
-            <input id="ph-port-input" class="ph-port-input" placeholder="端口号或 PID" />
-            <button class="btn btn-ghost btn-sm" id="btn-port-kill-manual" title="清理指定端口或 PID 的占用进程（不限于列表内端口）">清理</button>
-            <button class="btn btn-ghost btn-sm" id="btn-port-kill-all" title="强制结束列表中全部占用进程（本项目端口）">一键清理</button>
-            <button class="btn btn-ghost btn-sm" id="ph-port-refresh" title="重新检测端口占用">刷新</button>
+            <input class="ph-port-input" placeholder="端口号或 PID" />
+            <button class="btn btn-ghost btn-sm btn-port-kill-manual" title="清理指定端口或 PID 的占用进程（不限于列表内端口）">清理</button>
+            <button class="btn btn-ghost btn-sm btn-port-kill-all" title="强制结束列表中全部占用进程（本项目端口）">一键清理</button>
+            <button class="btn btn-ghost btn-sm ph-port-refresh" title="重新检测端口占用">刷新</button>
           </div>
-          <div class="ph-body" id="ph-ports"><div class="ph-empty">（加载中…）</div></div>
-          <div class="ph-port-result" id="ph-port-result" hidden></div>
+          <div class="ph-body ph-ports"><div class="ph-empty">（加载中…）</div></div>
+          <div class="ph-port-result" hidden></div>
         </div>
-        <div class="ph-logs" id="ph-logs"></div>
+        <div class="ph-logs"></div>
       </section>
-
-      <!-- 卡片放大遮罩（放大卡片的宿主，点空白/Esc 还原） -->
-      <div id="ph-zoom" class="ph-zoom-overlay hidden"></div>
-
-      <section class="log-card">
-        <div class="log-head">
-          <span class="log-title">运行日志</span>
-          <label class="chk"><input type="checkbox" id="autoscroll" checked /> 自动滚动</label>
-          <span class="font-ctl" title="日志字号（10~24px，对主面板与首页卡片同时生效）">
-            <button class="btn btn-ghost btn-sm" id="font-minus" title="减小日志字号">A−</button>
-            <span id="font-val">13</span>
-            <button class="btn btn-ghost btn-sm" id="font-plus" title="增大日志字号">A＋</button>
-          </span>
-          <button class="btn btn-ghost btn-sm" id="btn-clear-log">清屏</button>
-          <span class="log-path" id="log-path"></span>
-        </div>
-        <div class="log-body" id="log-body">
-          <div class="log-placeholder">（暂无日志）</div>
-        </div>
-      </section>
-    </main>
-  </div>
+    </div>
+  </template>
 
   <div id="toast" class="toast hidden"></div>
 
@@ -135,6 +185,8 @@
     <div class="ctx-item" data-act="start"><span class="ico">▶</span>启动<span class="kbd">Ctrl+Alt+S</span></div>
     <div class="ctx-item" data-act="stop"><span class="ico">■</span>停止<span class="kbd">Ctrl+Alt+X</span></div>
     <div class="ctx-item" data-act="restart"><span class="ico">⟳</span>重启<span class="kbd">Ctrl+Alt+R</span></div>
+    <div class="ctx-item" data-act="start-nobuild"><span class="ico">▶</span>仅启动（跳过构建）<span class="kbd">先 svc build</span></div>
+    <div class="ctx-item" data-act="restart-nobuild"><span class="ico">⟳</span>仅重启（跳过构建）<span class="kbd">产物已就位</span></div>
     <div class="ctx-sep"></div>
     <div class="ctx-item" data-act="mvup"><span class="ico">↑</span>上移<span class="kbd">调整顺序</span></div>
     <div class="ctx-item" data-act="mvdown"><span class="ico">↓</span>下移<span class="kbd">调整顺序</span></div>
@@ -329,6 +381,18 @@
         </div>
         <div class="set-row">
           <div class="set-info">
+            <div class="set-name">默认终端类型</div>
+            <div class="set-desc">「项目终端」按钮与新会话弹窗的默认终端；可随时在会话编辑中单独修改</div>
+          </div>
+          <select id="set-term-kind" class="upd-token" style="width:auto">
+            <option value="cmd">CMD（Windows 命令提示符）</option>
+            <option value="powershell">PowerShell</option>
+            <option value="bash">Bash（Git Bash / WSL）</option>
+            <option value="sh">sh</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <div class="set-info">
             <div class="set-name">界面主题</div>
             <div class="set-desc">切换即时生效，选择会被记住</div>
           </div>
@@ -361,6 +425,31 @@
     </div>
   </div>
 
+  <!-- 终端会话弹窗（新建 / 编辑共用） -->
+  <div class="overlay hidden" id="modal-term">
+    <div class="modal">
+      <div class="modal-title" id="term-modal-title">新建终端会话</div>
+      <div class="form">
+        <label>会话名称</label>
+        <input id="f-term-name" placeholder="如 构建终端 / 后端调试（留空自动命名）" />
+        <label>终端类型<span class="req">*</span></label>
+        <select id="f-term-kind">
+          <option value="cmd">CMD（Windows 命令提示符）</option>
+          <option value="powershell">PowerShell</option>
+          <option value="bash">Bash（Git Bash / WSL）</option>
+          <option value="sh">sh</option>
+        </select>
+        <label>工作目录</label>
+        <input id="f-term-workdir" class="wide" placeholder="可选，如 D:/works/demo；会话内 cd 会持久切换目录" />
+        <div class="kv-hint">每条命令经对应 shell 执行：CMD → cmd /C、PowerShell → powershell -Command、Bash → bash -c；stdout 与 stderr 分色显示，退出码与耗时在状态栏查看。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btn-term-save">保存</button>
+        <button class="btn btn-ghost" data-close>取消</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 忽略规则编辑弹窗（SVN=.svnignore / Git=.gitignore，保存即生效） -->
   <div class="overlay hidden" id="modal-ignore">
     <div class="modal">
@@ -379,7 +468,10 @@
   <!-- 待提交变更行右键菜单：按需动态生成（精确 / 同名 / 同类型 / 所在目录） -->
   <div id="ig-menu" class="ctx-menu hidden"></div>
 
-  <script>
+  </body>
+</html>
+
+<script>
 // ---- 测试桩：替换 Tauri IPC；list_ports 读 window.__PORTS__，kill_pids 捕获入参并同步从列表移除 ----
 window.__PORTS__ = [];
 window.__PORTNAME__ = {}; // pid -> 进程名（kill_pids 桩回显用）
@@ -415,6 +507,11 @@ window.__TAURI__ = {
   const $id = (id) => document.getElementById(id);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   try {
+    state.projects = [{ id: "p1", name: "P1", remark: "", workdir: null }];
+    state.projects = [{ id: "p1", name: "P1", remark: "", workdir: null }];
+    state.projects = [{ id: "p1", name: "P1", remark: "", workdir: null }];
+    state.projects = [{ id: "p1", name: "P1", remark: "", workdir: null }];
+    state.projects = [{ id: "p1", name: "P1", remark: "", workdir: null }];
     state.projectHome = "p1";
     state.rows = [
       { proj_id: "p1", id: "svc-a", port: "8000" },
@@ -428,16 +525,20 @@ window.__TAURI__ = {
       { port: 5173, pid: 4001, name: "node.exe" },
     ];
     window.__PORTNAME__ = { 1232: "svchost.exe", 3001: "java.exe", 3002: "java.exe", 4001: "node.exe" };
-    await loadPhPorts();
+    openProjectTab("p1");
+    await sleep(30);
+    const ptab = () => tabById("proj:p1");
+    const ppage = () => document.querySelector('.page[data-tab="proj:p1"]');
+    await loadPhPorts(ptab());
     await sleep(30);
 
     // S1 项目视图渲染：只显示本项目配置端口（8000/9000），系统与无关端口（135/5173）不进列表
-    const rows = () => [...document.querySelectorAll("#ph-ports .port-row:not(.port-head)")];
+    const rows = () => [...document.querySelectorAll('.page[data-tab="proj:p1"] .ph-ports .port-row:not(.port-head)')];
     const busyRows = () => rows().filter((r) => !r.classList.contains("port-free"));
     t("S1 渲染3行(2占用+1空闲)", rows().length === 3 && busyRows().length === 2);
     t("S1 系统端口135被过滤", !rows().some((r) => r.querySelector(".port-num").textContent.startsWith("135")));
     t("S1 无关端口5173被过滤", !rows().some((r) => r.querySelector(".port-num").textContent.startsWith("5173")));
-    t("S1 计数为占用/配置", $id("ph-port-count").textContent.includes("占用 2") && $id("ph-port-count").textContent.includes("配置 2"));
+    t("S1 计数为占用/配置", ppage().querySelector(".ph-port-count").textContent.includes("占用 2") && ppage().querySelector(".ph-port-count").textContent.includes("配置 2"));
     const row8000 = busyRows()[0];
     t("S1 占用行标注服务名徽标", row8000.querySelector(".port-badge").textContent === "svc-a");
     t("S1 行内含进程名与PID", row8000.textContent.includes("java.exe") && row8000.textContent.includes("3001"));
@@ -458,8 +559,8 @@ window.__TAURI__ = {
     $id("btn-confirm-ok").click();
     await sleep(60);
     t("S3 kill_pids 收到正确PID", JSON.stringify(window.__KILLED__) === "[3001]");
-    t("S3 结果区显示成功行", !$id("ph-port-result").hidden
-      && $id("ph-port-result").textContent.includes("✓ java.exe") && $id("ph-port-result").textContent.includes("已结束"));
+    t("S3 结果区显示成功行", !ppage().querySelector(".ph-port-result").hidden
+      && ppage().querySelector(".ph-port-result").textContent.includes("✓ java.exe") && ppage().querySelector(".ph-port-result").textContent.includes("已结束"));
     t("S3 列表已刷新(剩1占用+1空闲)", busyRows().length === 1 && rows().length === 2);
     t("S3 toast 成功反馈", !$id("toast").classList.contains("hidden") && $id("toast").textContent.includes("已结束 1 个进程"));
 
@@ -471,10 +572,10 @@ window.__TAURI__ = {
       { port: 5173, pid: 4001, name: "node.exe" },
     ];
     window.__KILLED__ = null;
-    await loadPhPorts();
+    await loadPhPorts(ptab());
     await sleep(30);
-    $id("ph-port-input").value = "8000";
-    await manualPortKill();
+    ppage().querySelector(".ph-port-input").value = "8000";
+    await manualPortKill(ptab());
     t("S4 端口确认弹窗列出全部占用进程", !$id("modal-confirm").classList.contains("hidden")
       && $id("confirm-text").textContent.includes("3001") && $id("confirm-text").textContent.includes("3002"));
     $id("btn-confirm-ok").click();
@@ -484,8 +585,8 @@ window.__TAURI__ = {
 
     // S4b 手动清理不受项目过滤限制（输入列表外的 135 仍可清理——兜底能力）
     window.__PORTS__.push({ port: 135, pid: 1232, name: "svchost.exe" });
-    $id("ph-port-input").value = "135";
-    await manualPortKill();
+    ppage().querySelector(".ph-port-input").value = "135";
+    await manualPortKill(ptab());
     t("S4b 列表外端口可手动清理", $id("confirm-text").textContent.includes("svchost.exe"));
     $id("modal-confirm").querySelector("[data-close]").click();
 
@@ -497,41 +598,43 @@ window.__TAURI__ = {
     ];
     window.__PORTNAME__[5001] = "python.exe";
     window.__KILLED__ = null;
-    await loadPhPorts();
+    await loadPhPorts(ptab());
     await sleep(30);
     t("S5 列表只显示本项目9000", busyRows().length === 1 && busyRows()[0].textContent.includes("9000"));
-    $id("btn-port-kill-all").click();
+    ppage().querySelector(".btn-port-kill-all").click();
     t("S5 一键清理确认只列本项目进程", $id("confirm-text").textContent.includes("python.exe")
       && !$id("confirm-text").textContent.includes("svchost.exe") && !$id("confirm-text").textContent.includes("node.exe"));
     $id("btn-confirm-ok").click();
     await sleep(60);
     t("S5 仅本项目PID下发", JSON.stringify([...window.__KILLED__].sort()) === "[5001]");
     t("S5 清理后全为空闲行", busyRows().length === 0 && rows().length === 2);
-    t("S5 结果区1条成功", [...$id("ph-port-result").querySelectorAll(".port-result-line.ok")].length === 1);
+    t("S5 结果区1条成功", [...ppage().querySelector(".ph-port-result").querySelectorAll(".port-result-line.ok")].length === 1);
 
     // S6 手动按 PID 清理（不在当前列表的 PID → 名称为未知进程）
-    $id("ph-port-input").value = "9999";
-    await manualPortKill();
+    ppage().querySelector(".ph-port-input").value = "9999";
+    await manualPortKill(ptab());
     t("S6 未知PID走PID清理路径", $id("confirm-text").textContent.includes("9999") && $id("confirm-text").textContent.includes("未知进程"));
     $id("modal-confirm").querySelector("[data-close]").click();
 
     // S7 非数字输入被拦截
     window.__KILLED__ = null;
-    $id("ph-port-input").value = "abc";
-    await manualPortKill();
+    ppage().querySelector(".ph-port-input").value = "abc";
+    await manualPortKill(ptab());
     t("S7 非数字输入报错且不弹确认", $id("toast").textContent.includes("数字") && window.__KILLED__ === null);
 
     // S8 全空闲时一键清理有提示
-    $id("btn-port-kill-all").click();
+    ppage().querySelector(".btn-port-kill-all").click();
     t("S8 全空闲一键清理有提示", $id("toast").textContent.includes("没有占用中的端口") && window.__KILLED__ === null);
 
     // S9 项目没配置任何端口 → 明确空态（不显示系统端口）
-    state.projectHome = "p3";
-    await loadPhPorts();
+    openProjectTab("p3");
     await sleep(30);
-    t("S9 无配置端口显示空态", $id("ph-ports").textContent.includes("没有服务配置监听端口"));
-    t("S9 无配置时不显示任何端口行", rows().length === 0 && $id("ph-port-count").hidden);
-    state.projectHome = "p1";
+    const ppage3 = () => document.querySelector('.page[data-tab="proj:p3"]');
+    await loadPhPorts(tabById("proj:p3"));
+    await sleep(30);
+    t("S9 无配置端口显示空态", ppage3().querySelector(".ph-ports").textContent.includes("没有服务配置监听端口"));
+    t("S9 无配置时不显示任何端口行", ppage3().querySelectorAll(".ph-ports .port-row").length === 0 && ppage3().querySelector(".ph-port-count").hidden);
+    activateTab(tabById("proj:p1"));
 
     // S10 长服务名截断：徽标不溢出端口列、不与 PID 列重叠，全名保留在 title
     state.rows[0].id = "svc-a-very-long-service-name-for-overflow";
@@ -539,7 +642,7 @@ window.__TAURI__ = {
       { port: 8000, pid: 3001, name: "java.exe" },
       { port: 9000, pid: 5001, name: "python.exe" },
     ];
-    await loadPhPorts();
+    await loadPhPorts(ptab());
     await sleep(30);
     const r10 = busyRows()[0];
     const numEl = r10.querySelector(".port-num");
