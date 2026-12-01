@@ -6,6 +6,7 @@
 # 本地部署产物与运行数据
 /bin/
 /dist/
+/build/
 release/
 *.zip
 
