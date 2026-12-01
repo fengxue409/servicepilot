@@ -5,6 +5,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::util;
+
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024; // 单文件 5MB
 const KEEP_ROTATED: u32 = 3; // 保留 3 个历史轮转文件
 
@@ -251,10 +253,14 @@ pub fn tail(path: &Path, n: usize) -> Result<Vec<String>, String> {
         return Ok(vec![]);
     }
     let bytes = fs::read(path).map_err(|e| format!("读取日志失败: {}", e))?;
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().filter(|l| !InlineRefresher::is_progress(l)).collect();
+    let lines: Vec<String> = bytes
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| util::decode_smart(l.strip_suffix(b"\r").unwrap_or(l)))
+        .filter(|l| !InlineRefresher::is_progress(l))
+        .collect();
     let start = lines.len().saturating_sub(n);
-    Ok(lines[start..].iter().map(|s| s.to_string()).collect())
+    Ok(lines[start..].to_vec())
 }
 
 /// GUI 增量读取：从字节偏移 offset 起读取完整行，返回 (新偏移, 新行)。
@@ -292,8 +298,12 @@ pub fn read_since(path: &Path, offset: u64) -> Result<(u64, Vec<String>), String
         None => 0,
     };
     let new_off = if tail_mode { len } else { offset + cut as u64 };
-    let text = String::from_utf8_lossy(&buf[..cut]);
-    let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+    // 逐行解码（UTF-8 严格 → GBK 兜底）：GBK 日志正确还原，混合编码行互不影响
+    let mut lines: Vec<String> = buf[..cut]
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| util::decode_smart(l.strip_suffix(b"\r").unwrap_or(l)))
+        .collect();
     if tail_mode && !lines.is_empty() {
         lines.remove(0); // 起点落在行中间：首个残行不完整，丢弃
     }
@@ -313,8 +323,12 @@ pub fn follow(path: &Path, n: usize, should_stop: &dyn Fn() -> bool) -> Result<(
     let mut pos: u64;
     // 先打印最后 n 行（进度行是瞬时状态，历史里没有意义，直接过滤）
     let all = fs::read(path).map_err(|e| format!("读取日志失败: {}", e))?;
-    let text = String::from_utf8_lossy(&all);
-    let lines: Vec<&str> = text.lines().filter(|l| !InlineRefresher::is_progress(l)).collect();
+    let lines: Vec<String> = all
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| util::decode_smart(l.strip_suffix(b"\r").unwrap_or(l)))
+        .filter(|l| !InlineRefresher::is_progress(l))
+        .collect();
     let start = lines.len().saturating_sub(n);
     for l in &lines[start..] {
         println!("{}", l);
@@ -343,16 +357,18 @@ pub fn follow(path: &Path, n: usize, should_stop: &dyn Fn() -> bool) -> Result<(
                             None => 0,
                         };
                         pos += cut as u64;
-                        let text = String::from_utf8_lossy(&buf[..cut]);
-                        for l in text.lines() {
-                            if InlineRefresher::is_progress(l) {
+                        // 逐行智能解码（UTF-8 → GBK 兜底），进度行摘要同理
+                        let chunk = &buf[..cut];
+                        for l in chunk.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                            let line = util::decode_smart(l.strip_suffix(b"\r").unwrap_or(l));
+                            if InlineRefresher::is_progress(&line) {
                                 if tty {
-                                    inl.refresh(&InlineRefresher::summarize(l));
+                                    inl.refresh(&InlineRefresher::summarize(&line));
                                 }
                                 // 非 TTY：进度行是瞬时状态，重定向日志里直接丢弃
                             } else {
                                 inl.endline();
-                                println!("{}", l);
+                                println!("{}", line);
                             }
                         }
                     }

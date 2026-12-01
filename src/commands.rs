@@ -36,8 +36,10 @@ ServicePilot 命令一览
         [--build ...] [--build-timeout <秒>] [--classpath ...]
         编辑服务配置；省略的字段保留原值；--port 0 / --deps \"\" / --build \"\"
         等传空值即清除该项；运行中的服务编辑后重启才生效
-  svc build <项目>/<服务> | <项目>  只执行启动前构建（不启动服务），
-        输出进服务日志；用于编译验证或提前产出部署物。
+  svc build <项目>/<服务> | <项目> [--full]
+        只执行启动前构建（不启动服务），输出进服务日志；
+        用于编译验证或提前产出部署物。默认增量：自上次成功构建后
+        工作目录无变更则直接跳过（缓存命中）；--full 忽略缓存强制全量。
         运行中服务拒绝构建（devtools 边跑边 clean 竞态）；同服务并发构建互斥
   svc clone <项目> <id> [新id]       克隆服务（命令/目录/环境/端口/依赖全保留）
   svc rm <项目> <id>                 删除服务
@@ -50,16 +52,19 @@ ServicePilot 命令一览
   ports kill-pid <PID> [--yes]       按 PID 强制结束进程（--yes 跳过确认）
 运行控制（服务均为后台守护式：启动后 CLI 立即返回，终端不被占用；
 CLI 与 GUI 共享运行状态，任一侧启动的服务在另一侧可见可停）
-  start  <项目>/<服务> | <项目> | --all [--wait <秒>] [--no-build]
+  start  <项目>/<服务> | <项目> | --all [--wait <秒>] [--no-build] [--full-build]
         启动；<项目> = 一键启动（按依赖顺序启动 + 端口就绪等待，任一失败自动
         回滚本次已启动的服务）；单服务加 --wait <秒> 则轮询端口就绪后才返回；
-        --no-build 跳过启动前构建（仅单服务；先 svc build 自行编译后免构建拉起）
+        --no-build 跳过启动前构建（仅单服务；先 svc build 自行编译后免构建拉起）；
+        --full-build 强制全量构建（忽略增量缓存，仅单服务；
+        默认增量：工作目录无变更自动跳过构建）
   stop   <项目>/<服务> | <项目> | --all   停止（<项目> 按依赖逆序停止）
-  restart <项目>/<服务> | <项目> | --all [--no-build]
-        重启（--no-build 跳过启动前构建，仅单服务）
-  redeploy <项目>/<服务> [--no-build] [--wait <秒>]
+  restart <项目>/<服务> | <项目> | --all [--no-build] [--full-build]
+        重启（--no-build 跳过启动前构建 / --full-build 强制全量构建，仅单服务）
+  redeploy <项目>/<服务> [--no-build] [--full-build] [--wait <秒>]
         一键重新部署（AI 推荐工作流）：停止（如在跑）→ 等旧进程真正退出 →
-        启动前构建（--no-build 跳过）→ 免构建启动 → 端口就绪等待（默认 60 秒）；
+        启动前构建（--no-build 跳过 / --full-build 强制全量；默认增量，无变更跳过）
+        → 免构建启动 → 端口就绪等待（默认 60 秒）；
         任一步失败输出原因并以退出码 1 结束（AI/脚本拿确定性信号）
   status | list                       服务状态总览（STATE/PID/运行时长；
                                       异常退出的服务附带失败原因摘要）
@@ -74,6 +79,8 @@ CLI 与 GUI 共享运行状态，任一侧启动的服务在另一侧可见可�
   logs -f <项目>/<服务> [行数]        跟读日志（REPL 中按回车退出）；
                                       webpack 进度行自动单行原地刷新，不刷屏
 其他
+  gui      打开图形管理台（合并版单文件：无参数/双击运行即进入 GUI）
+  cli      进入交互式命令行（REPL）模式
   save     立即保存配置    exit | quit  退出
 目标简写：proj/svc 支持前缀匹配，唯一即可；<项目> 等价于该项目的全部服务";
 
@@ -113,6 +120,7 @@ pub fn proj_add(ctx: &mut Ctx, args: &[String]) {
         remark: args.get(2).cloned().unwrap_or_default(),
         services: vec![],
         workdir: None,
+        proxy_listeners: Vec::new(),
     });
     save(ctx);
     ok_prefix(&format!("项目 \"{}\" 已添加（当前共 {} 个项目）", id, ctx.store.data.projects.len()));
@@ -628,11 +636,21 @@ pub fn svc_edit(ctx: &mut Ctx, args: &[String]) {
     ok_prefix(&format!("服务 {}/{} 已更新: {}{}", proj, id, changed.join("，"), running_hint));
 }
 
-/// svc build <项目>/<服务> | <项目>：只执行启动前构建（不启动服务）。
+/// svc build <项目>/<服务> | <项目> [--full]：只执行启动前构建（不启动服务）。
+/// 默认增量：自上次成功构建后无文件变更则跳过（缓存命中）；--full 忽略缓存强制全量。
 /// 输出与启动路径完全一致地追加进服务日志；用于编译验证或提前产出部署物。
 pub fn svc_build(ctx: &mut Ctx, args: &[String]) {
-    let Some(spec) = args.first() else {
-        err_prefix("用法: svc build <项目>/<服务> | <项目>");
+    let mut full = false;
+    let mut specs: Vec<&str> = Vec::new();
+    for a in args {
+        if a == "--full" {
+            full = true;
+        } else {
+            specs.push(a.as_str());
+        }
+    }
+    let Some(spec) = specs.first() else {
+        err_prefix("用法: svc build <项目>/<服务> | <项目> [--full]");
         return;
     };
     let keys = match resolve_keys(ctx, spec) {
@@ -684,9 +702,22 @@ pub fn svc_build(ctx: &mut Ctx, args: &[String]) {
         if let Some(parent) = log_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        println!("{}构建 {}:{} {}", CYAN, key.display(), RESET, cfg.build_command);
-        match servicepilot::manager::run_build(&cfg, wd.as_deref(), &log_file) {
-            Ok(secs) => ok_prefix(&format!("{} 构建完成（耗时 {} 秒），日志: {}", key.display(), secs, log_file.display())),
+        println!(
+            "{}构建 {}:{} {}{}",
+            CYAN,
+            key.display(),
+            RESET,
+            cfg.build_command,
+            if full { "（--full 强制全量）" } else { "" }
+        );
+        match servicepilot::manager::run_build_ex(&cfg, wd.as_deref(), &log_file, Some(key), full) {
+            Ok(o) => {
+                if o.skipped {
+                    ok_prefix(&format!("{} 增量构建缓存命中: {}（未执行构建命令；强制重建用 svc build {} --full）", key.display(), o.note, key.display()));
+                } else {
+                    ok_prefix(&format!("{} 构建完成（耗时 {} 秒），日志: {}", key.display(), o.secs, log_file.display()));
+                }
+            }
             Err(e) => {
                 err_prefix(&format!("{}: {}", key.display(), e));
                 failed += 1;
@@ -1062,7 +1093,7 @@ pub fn resolve_keys(ctx: &mut Ctx, spec: &str) -> Result<Vec<ServiceKey>, String
     }
 }
 
-fn run_action(ctx: &mut Ctx, spec: &str, action: &str, skip_build: bool) {
+fn run_action(ctx: &mut Ctx, spec: &str, action: &str, skip_build: bool, full_build: bool) {
     let keys = match resolve_keys(ctx, spec) {
         Ok(k) => k,
         Err(e) => {
@@ -1070,9 +1101,11 @@ fn run_action(ctx: &mut Ctx, spec: &str, action: &str, skip_build: bool) {
             return;
         }
     };
-    // skip_build 时改用 -nobuild 后缀 op，GUI dispatch 据此走免构建通路
+    // skip_build 时改用 -nobuild 后缀 op，full_build 用 -full 后缀，GUI dispatch 据此分流
     let op = if skip_build && action != "stop" {
         format!("{action}-nobuild")
+    } else if full_build {
+        format!("{action}-full")
     } else {
         action.to_string()
     };
@@ -1085,12 +1118,14 @@ fn run_action(ctx: &mut Ctx, spec: &str, action: &str, skip_build: bool) {
                 Err(e) => err_prefix(&format!("{}: {}", key.display(), e)),
             },
             None => {
-                let r = match (action, skip_build) {
-                    ("start", false) => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
-                    ("start", true) => ctx.manager.start_skip_build(&ctx.store, &ctx.data_dir, &key),
-                    ("stop", _) => ctx.manager.stop(&ctx.data_dir, &key),
-                    ("restart", false) => ctx.manager.restart(&ctx.store, &ctx.data_dir, &key),
-                    ("restart", true) => ctx.manager.restart_skip_build(&ctx.store, &ctx.data_dir, &key),
+                let r = match (action, skip_build, full_build) {
+                    ("start", false, false) => ctx.manager.start(&ctx.store, &ctx.data_dir, &key),
+                    ("start", true, _) => ctx.manager.start_skip_build(&ctx.store, &ctx.data_dir, &key),
+                    ("start", false, true) => ctx.manager.start_full_build(&ctx.store, &ctx.data_dir, &key),
+                    ("stop", _, _) => ctx.manager.stop(&ctx.data_dir, &key),
+                    ("restart", false, false) => ctx.manager.restart(&ctx.store, &ctx.data_dir, &key),
+                    ("restart", true, _) => ctx.manager.restart_skip_build(&ctx.store, &ctx.data_dir, &key),
+                    ("restart", false, true) => ctx.manager.restart_full_build(&ctx.store, &ctx.data_dir, &key),
                     _ => Ok(String::new()),
                 };
                 match r {
@@ -1326,8 +1361,10 @@ pub fn vcs_status_cmd(ctx: &mut Ctx, args: &[String]) {
 pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
     // --wait <秒>：单服务启动后轮询端口就绪再返回（AI/脚本拿确定性信号，避免盲等）
     // --no-build：跳过启动前构建（仅单服务；先 svc build 自行编译好再免构建拉起）
+    // --full-build：强制全量构建（忽略增量构建缓存，仅单服务）
     let mut wait_secs: Option<u64> = None;
     let mut no_build = false;
+    let mut full_build = false;
     let mut rest: Vec<String> = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -1346,6 +1383,10 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
                 no_build = true;
                 i += 1;
             }
+            "--full-build" => {
+                full_build = true;
+                i += 1;
+            }
             s => {
                 rest.push(s.to_string());
                 i += 1;
@@ -1353,6 +1394,10 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
         }
     }
     let args = rest;
+    if no_build && full_build {
+        err_prefix("--no-build 与 --full-build 互斥：一个跳过构建、一个强制全量构建");
+        return;
+    }
     if args.first().map(|s| s.as_str()) == Some("--all") {
         let projs: Vec<String> = ctx
             .store
@@ -1390,12 +1435,16 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
                 err_prefix("--no-build 仅支持单服务（start <项目>/<服务>）；一键启动始终执行启动前构建");
                 return;
             }
+            if full_build {
+                err_prefix("--full-build 仅支持单服务（start <项目>/<服务>）；一键启动走增量构建（无变更自动跳过）");
+                return;
+            }
             let pid = p.id.clone();
             let _ = orchestrate_start(ctx, &pid);
         }
         Err(_) => {
             if wait_secs.is_none() {
-                run_action(ctx, spec, "start", no_build);
+                run_action(ctx, spec, "start", no_build, full_build);
                 return;
             }
             // --wait 路径：需要唯一定位到单服务并取到端口配置
@@ -1421,7 +1470,13 @@ pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {
                 .and_then(|p| p.services.iter().find(|s| s.id == key.svc))
                 .and_then(|s| s.port);
             // 优先 GUI 守护进程代启；GUI 不在位才本地直启
-            let fwd_op = if no_build { "start-nobuild" } else { "start" };
+            let fwd_op = if no_build {
+                "start-nobuild"
+            } else if full_build {
+                "start-full"
+            } else {
+                "start"
+            };
             let r = match ipc::try_forward(&ctx.data_dir, fwd_op, &key.display()) {
                 Some(Ok(msg)) => Ok(format!("[GUI 代执行] {msg}")),
                 Some(Err(e)) => Err(e),
@@ -1502,29 +1557,35 @@ pub fn cmd_stop(ctx: &mut Ctx, args: &[String]) {
             let pid = p.id.clone();
             orchestrate_stop(ctx, &pid);
         }
-        Err(_) => run_action(ctx, spec, "stop", false),
+        Err(_) => run_action(ctx, spec, "stop", false, false),
     }
 }
 
 pub fn cmd_restart(ctx: &mut Ctx, args: &[String]) {
     // --no-build：跳过启动前构建（仅单服务；先 svc build 自行编译好再免构建重启）
+    // --full-build：强制全量构建（忽略增量构建缓存，仅单服务）
     let mut no_build = false;
+    let mut full_build = false;
     let mut rest: Vec<String> = vec![];
     for a in args {
-        if a == "--no-build" {
-            no_build = true;
-        } else {
-            rest.push(a.clone());
+        match a.as_str() {
+            "--no-build" => no_build = true,
+            "--full-build" => full_build = true,
+            _ => rest.push(a.clone()),
         }
     }
     let args = rest;
+    if no_build && full_build {
+        err_prefix("--no-build 与 --full-build 互斥：一个跳过构建、一个强制全量构建");
+        return;
+    }
     let Some(spec) = args.first() else {
-        err_prefix("用法: restart <项目>/<服务> | <项目> | --all [--no-build]");
+        err_prefix("用法: restart <项目>/<服务> | <项目> | --all [--no-build] [--full-build]");
         return;
     };
     if spec == "--all" {
-        if no_build {
-            err_prefix("--no-build 仅支持单服务（restart <项目>/<服务>）");
+        if no_build || full_build {
+            err_prefix("--no-build / --full-build 仅支持单服务（restart <项目>/<服务>）");
             return;
         }
         let keys: Vec<ServiceKey> = ctx
@@ -1543,20 +1604,22 @@ pub fn cmd_restart(ctx: &mut Ctx, args: &[String]) {
         return;
     }
     // 项目级一键重启不存在（restart <项目> 走 resolve_keys 单服务定位）；
-    run_action(ctx, spec, "restart", no_build);
+    run_action(ctx, spec, "restart", no_build, full_build);
 }
 
 // ---------------- redeploy：AI 推荐工作流一键化 ----------------
 
-/// 解析 redeploy 参数：单个服务 spec + --no-build + --wait <秒>（默认 60）
-fn parse_redeploy_args(args: &[String]) -> Result<(Option<String>, bool, u64), String> {
+/// 解析 redeploy 参数：单个服务 spec + --no-build / --full-build + --wait <秒>（默认 60）
+fn parse_redeploy_args(args: &[String]) -> Result<(Option<String>, bool, bool, u64), String> {
     let mut spec: Option<String> = None;
     let mut no_build = false;
+    let mut full_build = false;
     let mut wait = 60u64;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--no-build" => no_build = true,
+            "--full-build" => full_build = true,
             "--wait" | "-w" => {
                 match args.get(i + 1).and_then(|s| s.parse::<u64>().ok()).filter(|n| (1..=600).contains(n)) {
                     Some(v) => {
@@ -1566,7 +1629,9 @@ fn parse_redeploy_args(args: &[String]) -> Result<(Option<String>, bool, u64), S
                     None => return Err("--wait 需要跟 1~600 的秒数，如 --wait 60".into()),
                 }
             }
-            s if s.starts_with('-') => return Err(format!("未知参数 \"{s}\"（支持 --no-build / --wait <秒>）")),
+            s if s.starts_with('-') => {
+                return Err(format!("未知参数 \"{s}\"（支持 --no-build / --full-build / --wait <秒>）"))
+            }
             s => {
                 if spec.is_some() {
                     return Err(format!("多余的参数 \"{s}\"；redeploy 仅支持单个服务（用 项目/服务 全名）"));
@@ -1576,15 +1641,18 @@ fn parse_redeploy_args(args: &[String]) -> Result<(Option<String>, bool, u64), S
         }
         i += 1;
     }
-    Ok((spec, no_build, wait))
+    if no_build && full_build {
+        return Err("--no-build 与 --full-build 互斥：一个跳过构建、一个强制全量构建".into());
+    }
+    Ok((spec, no_build, full_build, wait))
 }
 
-/// redeploy <项目>/<服务> [--no-build] [--wait <秒>]：AI 推荐工作流一键化。
-/// 停止（如在跑）→ 等旧进程真正退出 → 启动前构建（--no-build 跳过）→ 免构建启动
-/// → 端口就绪等待；端口超时则从 svc.log 提取启动失败原因。任一步失败返回 false
-/// （一次性命令模式据此 exit(1)，AI/脚本拿确定性信号；REPL 忽略返回值）。
+/// redeploy <项目>/<服务> [--no-build] [--full-build] [--wait <秒>]：AI 推荐工作流一键化。
+/// 停止（如在跑）→ 等旧进程真正退出 → 启动前构建（--no-build 跳过；增量检测无变更跳过，
+/// --full-build 强制全量）→ 免构建启动 → 端口就绪等待；端口超时则从 svc.log 提取启动
+/// 失败原因。任一步失败返回 false（一次性命令模式据此 exit(1)，AI/脚本拿确定性信号）。
 pub fn cmd_redeploy(ctx: &mut Ctx, args: &[String]) -> bool {
-    let (spec, no_build, wait_secs) = match parse_redeploy_args(args) {
+    let (spec, no_build, full_build, wait_secs) = match parse_redeploy_args(args) {
         Ok(v) => v,
         Err(e) => {
             err_prefix(&e);
@@ -1592,7 +1660,7 @@ pub fn cmd_redeploy(ctx: &mut Ctx, args: &[String]) -> bool {
         }
     };
     let Some(spec) = spec else {
-        err_prefix("用法: redeploy <项目>/<服务> [--no-build] [--wait <秒>]");
+        err_prefix("用法: redeploy <项目>/<服务> [--no-build] [--full-build] [--wait <秒>]");
         return false;
     };
     let keys = match resolve_keys(ctx, &spec) {
@@ -1676,8 +1744,14 @@ pub fn cmd_redeploy(ctx: &mut Ctx, args: &[String]) -> bool {
         if let Some(parent) = log_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match servicepilot::manager::run_build(&cfg, wd.as_deref(), &log_file) {
-            Ok(secs) => ok_prefix(&format!("构建完成（耗时 {secs} 秒）")),
+        match servicepilot::manager::run_build_ex(&cfg, wd.as_deref(), &log_file, Some(&key), full_build) {
+            Ok(o) => {
+                if o.skipped {
+                    ok_prefix(&format!("增量构建缓存命中: {}（强制重建加 --full-build）", o.note));
+                } else {
+                    ok_prefix(&format!("构建完成（耗时 {} 秒）", o.secs));
+                }
+            }
             Err(e) => {
                 err_prefix(&format!("{}: 构建失败: {}", key.display(), e));
                 return false;
@@ -2006,18 +2080,29 @@ mod redeploy_tests {
 
     #[test]
     fn parses_spec_flags_and_default_wait() {
-        let (spec, no_build, wait) = parse_redeploy_args(&a(&["TTV3/backend-dev"])).unwrap();
+        let (spec, no_build, full_build, wait) = parse_redeploy_args(&a(&["TTV3/backend-dev"])).unwrap();
         assert_eq!(spec.as_deref(), Some("TTV3/backend-dev"));
         assert!(!no_build);
+        assert!(!full_build);
         assert_eq!(wait, 60);
     }
 
     #[test]
     fn parses_no_build_and_wait() {
-        let (spec, no_build, wait) = parse_redeploy_args(&a(&["p/s", "--no-build", "--wait", "90"])).unwrap();
+        let (spec, no_build, full_build, wait) = parse_redeploy_args(&a(&["p/s", "--no-build", "--wait", "90"])).unwrap();
         assert_eq!(spec.as_deref(), Some("p/s"));
         assert!(no_build);
+        assert!(!full_build);
         assert_eq!(wait, 90);
+    }
+
+    #[test]
+    fn parses_full_build_flag() {
+        let (_, no_build, full_build, _) = parse_redeploy_args(&a(&["p/s", "--full-build"])).unwrap();
+        assert!(full_build);
+        assert!(!no_build);
+        // 互斥
+        assert!(parse_redeploy_args(&a(&["p/s", "--no-build", "--full-build"])).is_err());
     }
 
     #[test]
@@ -2035,9 +2120,10 @@ mod redeploy_tests {
 
     #[test]
     fn empty_args_ok_with_no_spec() {
-        let (spec, no_build, wait) = parse_redeploy_args(&a(&[])).unwrap();
+        let (spec, no_build, full_build, wait) = parse_redeploy_args(&a(&[])).unwrap();
         assert!(spec.is_none());
         assert!(!no_build);
+        assert!(!full_build);
         assert_eq!(wait, 60);
     }
 }

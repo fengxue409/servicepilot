@@ -5,6 +5,8 @@
 //! 子进程与工具进程生命周期解耦——工具退出后服务照常运行并继续写日志，
 //! 不存在管道断裂（EPIPE）问题；日志轮转在每次启动时检查执行。
 
+use crate::activity::{self, Phase};
+use crate::buildcache;
 use crate::logsink;
 use crate::store::{ServiceCfg, Store};
 use crate::util;
@@ -209,6 +211,12 @@ mod win_job {
     }
 }
 
+/// 进程树控制原语的公开再导出：终端代理执行（src-tauri/src/term.rs）等
+/// 外部模块复用，避免重复 Win32 声明。
+pub mod jobctl {
+    pub use super::win_job::{assign, close, create, pid_alive, terminate};
+}
+
 #[cfg(unix)]
 mod win_job {
     pub fn create() -> isize {
@@ -359,16 +367,22 @@ impl Manager {
 
     /// 启动服务：按 key 从 store 查配置后委托 start_cfg
     pub fn start(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
-        self.start_impl(store, data_dir, key, false)
+        self.start_impl(store, data_dir, key, false, false)
     }
 
     /// 跳过启动前构建直接启动：AI/脚本先 `svc build` 自行编译好后，
     /// 用本方法免构建拉起（或经 IPC op=start-nobuild 由 GUI 代执行），省去重复构建
     pub fn start_skip_build(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
-        self.start_impl(store, data_dir, key, true)
+        self.start_impl(store, data_dir, key, true, false)
     }
 
-    fn start_impl(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey, skip_build: bool) -> Result<String, String> {
+    /// 强制全量构建后启动：忽略增量构建缓存（怀疑缓存误判、产物被外部改动时用，
+    /// 经 IPC op=start-full 由 GUI 代执行）
+    pub fn start_full_build(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
+        self.start_impl(store, data_dir, key, false, true)
+    }
+
+    fn start_impl(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey, skip_build: bool, force_full: bool) -> Result<String, String> {
         let proj = store
             .find_project(&key.proj)
             .ok_or_else(|| format!("未找到项目 \"{}\"", key.proj))?;
@@ -378,19 +392,20 @@ impl Manager {
             .find(|s| s.id == key.svc)
             .cloned()
             .ok_or_else(|| format!("项目 {} 下未找到服务 \"{}\"", key.proj, key.svc))?;
-        self.start_cfg_ex(&cfg, data_dir, key, skip_build)
+        self.start_cfg_ex(&cfg, data_dir, key, skip_build, force_full)
     }
 
     /// 按给定配置启动服务（编排用：proj 已克隆，避免长时间持有 store 锁）。
-    /// 配置了 build_command 时先同步执行构建，失败/超时则服务不启动。
+    /// 配置了 build_command 时先同步执行构建（增量检测：无变更跳过），失败/超时则不启动。
     pub fn start_cfg(&mut self, cfg: &ServiceCfg, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
-        self.start_cfg_ex(cfg, data_dir, key, false)
+        self.start_cfg_ex(cfg, data_dir, key, false, false)
     }
 
     /// 按给定配置启动服务（编排用：proj 已克隆，避免长时间持有 store 键）。
     /// 配置了 build_command 时先同步执行构建，失败/超时则服务不启动；
-    /// skip_build=true 跳过构建（AI 已自行编译好的场景）。
-    pub fn start_cfg_ex(&mut self, cfg: &ServiceCfg, data_dir: &Path, key: &ServiceKey, skip_build: bool) -> Result<String, String> {
+    /// skip_build=true 跳过构建（AI 已自行编译好的场景）；
+    /// force_full=true 强制全量构建（忽略增量构建缓存）。
+    pub fn start_cfg_ex(&mut self, cfg: &ServiceCfg, data_dir: &Path, key: &ServiceKey, skip_build: bool, force_full: bool) -> Result<String, String> {
         self.poll();
         if let Some(r) = self.running.get(key) {
             if r.exited.is_none() {
@@ -426,8 +441,21 @@ impl Manager {
         logsink::rotate_if_big(&log_file);
 
         let built = !skip_build && !cfg.build_command.trim().is_empty();
+        // 增量构建缓存命中时带到启动结果（GUI toast / CLI 输出可见）
+        let mut build_note = String::new();
+        // 中间态登记（构建中 → 启动中）：界面据此把「启动」换成可用的「停止」，
+        // 停止请求无需等 Manager 锁即可终止构建进程。守卫保证任意返回路径都清理登记。
+        let key_disp = key.display();
+        let _phase = activity::guard(&key_disp, if built { Phase::Building } else { Phase::Starting });
         if built {
-            run_build(cfg, wd.as_deref(), &log_file)?;
+            let outcome = run_build_ex(cfg, wd.as_deref(), &log_file, Some(key), force_full)?;
+            if outcome.skipped {
+                build_note = format!("（{}）", outcome.note);
+            }
+            activity::set_phase(&key_disp, Phase::Starting);
+            if activity::cancel_requested(&key_disp) {
+                return Err("启动已取消（用户终止），服务未启动".into());
+            }
         }
 
         // 日志句柄：构建闭包里对同一文件 try_clone 出独立句柄，
@@ -524,16 +552,23 @@ impl Manager {
             ""
         };
         let msg = format!(
-            "服务 {} 已启动 (PID {}){}{}，日志: {}",
+            "服务 {} 已启动 (PID {}){}{}{}，日志: {}",
             key.display(),
             pid,
             skip_note,
+            build_note,
             hint,
             log_file.display()
         );
         self.running.insert(key.clone(), Running { child: Some(child), job, pid, started_at: Local::now(), exited: None });
         self.recently_stopped.remove(key);
         self.persist(data_dir);
+        // 启动途中被用户终止（取消信号在 spawn 前后到达）：立即回收刚拉起的进程，
+        // 保证「停止」按钮在启动中的任一时刻都能真正终止任务
+        if activity::cancel_requested(&key_disp) {
+            let _ = self.stop(data_dir, key);
+            return Err("启动已取消（用户终止），已回收刚拉起的进程".into());
+        }
         Ok(msg)
     }
 
@@ -580,8 +615,12 @@ impl Manager {
 
         // 第 2 级：taskkill 整树兜底（覆盖 Job assign 失败的场景，如父进程已在其他 Job 中）
         if !exited {
+            // CREATE_NO_WINDOW：GUI 无控制台，taskkill 兜底不能闪黑窗
+            #[cfg(windows)]
+            use std::os::windows::process::CommandExt;
             let _ = Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(0x0800_0000)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -628,15 +667,21 @@ impl Manager {
     }
 
     pub fn restart(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
-        self.restart_impl(store, data_dir, key, false)
+        self.restart_impl(store, data_dir, key, false, false)
     }
 
     /// 跳过启动前构建直接重启（AI/脚本自行编译好后免构建拉起新版）
     pub fn restart_skip_build(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
-        self.restart_impl(store, data_dir, key, true)
+        self.restart_impl(store, data_dir, key, true, false)
     }
 
-    fn restart_impl(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey, skip_build: bool) -> Result<String, String> {
+    /// 强制全量构建后重启：忽略增量构建缓存（怀疑缓存误判、产物被外部改动时用，
+    /// 经 IPC op=restart-full 由 GUI 代执行）
+    pub fn restart_full_build(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey) -> Result<String, String> {
+        self.restart_impl(store, data_dir, key, false, true)
+    }
+
+    fn restart_impl(&mut self, store: &Store, data_dir: &Path, key: &ServiceKey, skip_build: bool, force_full: bool) -> Result<String, String> {
         self.poll();
         if let Some(r) = self.running.get(key) {
             if r.exited.is_none() {
@@ -648,7 +693,7 @@ impl Manager {
         // restart 若后续 start 失败，本 key 保持「已停」语义：同样进 recently_stopped，
         // 防止 persist 把旧 state.json 条目（pid 已换）合并回来
         self.recently_stopped.insert(key.clone(), Instant::now());
-        self.start_impl(store, data_dir, key, skip_build)
+        self.start_impl(store, data_dir, key, skip_build, force_full)
     }
 
     /// 「退出时终止所有服务」武装：创建 kill-on-close Job，把 GUI 自身与当前
@@ -976,7 +1021,13 @@ pub fn extract_fail_reason(log_file: &Path) -> Option<String> {
 /// 连续 8 次启动失败后退出，2026-10-29 P0）：发现即拒绝并给出可行动提示
 #[cfg(windows)]
 fn detect_running_maven() -> Option<String> {
-    let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output().ok()?;
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW：GUI 无控制台，tasklist 会闪黑窗（每次启动前构建都会调用）
+    let out = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
     let mut hits = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         // CSV 行: "映像名","PID",...
@@ -995,21 +1046,62 @@ fn detect_running_maven() -> Option<String> {
     None
 }
 
-pub fn run_build(cfg: &ServiceCfg, wd: Option<&Path>, log_file: &Path) -> Result<u64, String> {
+/// 构建结果：skipped=true 表示增量构建缓存命中（无变更，未执行构建命令）；
+/// note 为跳过原因（构建命令未跑，供调用方展示）。
+#[derive(Debug, Clone)]
+pub struct BuildOutcome {
+    pub skipped: bool,
+    pub secs: u64,
+    pub note: String,
+}
+
+pub fn run_build(cfg: &ServiceCfg, wd: Option<&Path>, log_file: &Path) -> Result<BuildOutcome, String> {
+    run_build_ex(cfg, wd, log_file, None, false)
+}
+
+/// `key` 非 None 时可被 `activity::cancel_if_active` 终止：登记构建子进程 PID，
+/// 每个轮询点检查取消标记，命中即结束整棵构建进程树并以 Err 返回。
+/// `force_full` = 强制全量构建（忽略增量构建缓存，手动 `--full` 入口用）。
+pub fn run_build_ex(
+    cfg: &ServiceCfg,
+    wd: Option<&Path>,
+    log_file: &Path,
+    key: Option<&ServiceKey>,
+    force_full: bool,
+) -> Result<BuildOutcome, String> {
+    let kdisp = key.map(|k| k.display());
+    let clear_pid = || {
+        if let Some(k) = &kdisp {
+            activity::clear_build_pid(k);
+        }
+    };
     // 构建互斥：锁 = <日志目录>/build.lock（日志目录按服务隔离，锁粒度即服务）。
     // RAII 保证失败/超时/提前返回都会释放；签名保持不变，调用方零改动
     let _lock = acquire_lock_at(log_file.with_file_name("build.lock"))?;
-    // 外部 Maven 竞态防护：已有人在跑 mvn（尤其全量 clean package）时，
-    // 再叠加构建/启动只会拉长与运行中服务 devtools 的竞态窗口
-    if let Some(hits) = detect_running_maven() {
-        return Err(format!(
-            "检测到已有 Maven 进程在运行（{hits}）。为避免「边跑边 clean」与 devtools 产生类丢失竞态，已取消本次构建：可等其完成后再试，或用 start/restart --no-build 直接启动"
-        ));
-    }
     let command = cfg.build_command.trim();
     let parts = util::split_command(command);
     if parts.is_empty() {
         return Err("构建命令为空".into());
+    }
+    // 增量构建检测：自上次成功构建后工作目录无变更 → 直接跳过（缓存命中）。
+    // 有变更/缓存缺失/手动全量 → 执行构建命令，成功后刷新快照（record）
+    let log_dir = log_file.parent().unwrap_or_else(|| Path::new("."));
+    let build_reason = match buildcache::plan(cfg, log_dir, wd, force_full) {
+        buildcache::Plan::Skip(note) => {
+            let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+            append_log_line(log_file, &format!("\r\n[ServicePilot] {stamp} 增量构建: {note}，跳过构建\r\n"));
+            clear_pid();
+            return Ok(BuildOutcome { skipped: true, secs: 0, note });
+        }
+        buildcache::Plan::Build(r) => r,
+    };
+    // 外部 Maven 竞态防护：已有人在跑 mvn（尤其全量 clean package）时，
+    // 再叠加构建/启动只会拉长与运行中服务 devtools 的竞态窗口。
+    // 放在增量检测之后：缓存命中时不跑 tasklist，也不被外部 mvn 卡住
+    if let Some(hits) = detect_running_maven() {
+        return Err(format!(
+            "检测到已有 Maven 进程在运行（{hits}）。为避免「边跑边 clean」与 devtools 产生类丢失竞态，已取消本次构建：可等其完成后再试，或用 start/restart --no-build 直接启动"
+        ));
     }
     let mut cmd = Command::new(resolve_program(&parts[0]));
     cmd.args(&parts[1..]).stdin(Stdio::null());
@@ -1034,7 +1126,10 @@ pub fn run_build(cfg: &ServiceCfg, wd: Option<&Path>, log_file: &Path) -> Result
     cmd.stderr(Stdio::from(err));
 
     let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-    append_log_line(log_file, &format!("\r\n[ServicePilot] {stamp} 启动前构建开始: {command}\r\n"));
+    append_log_line(
+        log_file,
+        &format!("\r\n[ServicePilot] {stamp} 启动前构建开始: {command}\r\n[ServicePilot] {build_reason}\r\n"),
+    );
 
     let timeout = cfg.build_timeout_secs.unwrap_or(600).max(1);
     let t0 = std::time::Instant::now();
@@ -1047,13 +1142,36 @@ pub fn run_build(cfg: &ServiceCfg, wd: Option<&Path>, log_file: &Path) -> Result
         append_log_line(log_file, &format!("[ServicePilot] 构建命令启动失败: {e}{hint}\r\n"));
         format!("构建命令启动失败: {} {}", e, hint)
     })?;
+    // 登记构建子进程 PID：界面点「停止」时按进程树终止（mvn.cmd 经 cmd.exe 包装，须 /T）
+    if let Some(k) = &kdisp {
+        activity::set_build_pid(k, child.id());
+    }
     loop {
+        // 用户取消：结束整棵构建进程树，本次启动中止
+        if let Some(k) = &kdisp {
+            if activity::cancel_requested(k) {
+                let _ = activity::terminate_tree(child.id());
+                let _ = child.wait(); // 回收，防僵尸
+                append_log_line(log_file, "[ServicePilot] 启动前构建已终止（用户取消启动），服务不启动\r\n");
+                clear_pid();
+                return Err("启动前构建已终止（用户取消启动），服务未启动".into());
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 let secs = t0.elapsed().as_secs();
+                clear_pid();
                 return if status.success() {
                     append_log_line(log_file, &format!("[ServicePilot] 构建完成（耗时 {secs} 秒）\r\n"));
-                    Ok(secs)
+                    // 刷新增量构建快照：快照永远对应最近一次「成功」构建。
+                    // 构建失败时不刷新——下次按更早的成功快照判定（文件没变就跳过是对的）
+                    if let Err(e) = buildcache::record(cfg, log_dir, wd) {
+                        append_log_line(
+                            log_file,
+                            &format!("[ServicePilot] 增量构建缓存更新失败: {e}（下次启动仍全量构建）\r\n"),
+                        );
+                    }
+                    Ok(BuildOutcome { skipped: false, secs, note: String::new() })
                 } else {
                     let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into());
                     append_log_line(log_file, &format!("[ServicePilot] 构建失败（退出码 {code}），服务不启动\r\n"));
@@ -1064,12 +1182,16 @@ pub fn run_build(cfg: &ServiceCfg, wd: Option<&Path>, log_file: &Path) -> Result
                 if t0.elapsed().as_secs() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait(); // 回收，防僵尸
+                    clear_pid();
                     append_log_line(log_file, &format!("[ServicePilot] 构建超时（{timeout} 秒上限），服务不启动\r\n"));
                     return Err(format!("启动前构建超时（{timeout} 秒上限），服务未启动"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            Err(e) => return Err(format!("构建进程等待失败: {e}")),
+            Err(e) => {
+                clear_pid();
+                return Err(format!("构建进程等待失败: {e}"));
+            }
         }
     }
 }
@@ -1106,6 +1228,7 @@ mod exit_sweep_tests {
                 classpath: vec![],
             }],
             workdir: None,
+            proxy_listeners: Vec::new(),
         });
         let mut mgr = Manager::new();
         let key = ServiceKey::new("t", "long");
@@ -1192,8 +1315,9 @@ mod build_tests {
     fn run_build_success_returns_elapsed() {
         let log = tmp_log("ok");
         // 退出码 0 的最小构建命令
-        let secs = run_build(&build_cfg("cmd /c exit 0", None), None, &log).unwrap();
-        assert!(secs < 60);
+        let out = run_build(&build_cfg("cmd /c exit 0", None), None, &log).unwrap();
+        assert!(!out.skipped, "无缓存记录应执行构建");
+        assert!(out.secs < 60);
         let text = fs::read_to_string(&log).unwrap();
         assert!(text.contains("启动前构建开始"), "日志应有构建头: {text}");
         assert!(text.contains("构建完成"), "日志应有完成标记: {text}");
@@ -1207,6 +1331,36 @@ mod build_tests {
         assert!(e.contains("退出码 3"), "错误应带退出码: {e}");
         let text = fs::read_to_string(&log).unwrap();
         assert!(text.contains("构建失败"), "日志应有失败标记: {text}");
+        fs::remove_dir_all(log.parent().unwrap()).ok();
+    }
+
+    /// 增量构建端到端：首次全量 → 无变更跳过 → --full 强制全量 → 改文件再全量；
+    /// 构建失败不刷新快照（下次仍全量）
+    #[test]
+    fn run_build_incremental_skip_full_and_change() {
+        let log = tmp_log("incr");
+        let work = log.parent().unwrap().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.txt"), "aaa").unwrap();
+        let mut cfg = build_cfg("cmd /c exit 0", None);
+        cfg.workdir = work.to_string_lossy().into_owned();
+        let wd = Some(work.as_path());
+        // 首次：无缓存记录 → 全量构建
+        let o1 = run_build(&cfg, wd, &log).unwrap();
+        assert!(!o1.skipped, "首次构建应全量执行");
+        // 二次：无变更 → 缓存命中跳过
+        let o2 = run_build(&cfg, wd, &log).unwrap();
+        assert!(o2.skipped, "无变更应命中增量缓存");
+        assert!(!o2.note.is_empty(), "跳过应带原因");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("跳过构建"), "日志应有跳过标记: {text}");
+        // force_full 强制全量（忽略缓存）
+        let o3 = run_build_ex(&cfg, wd, &log, None, true).unwrap();
+        assert!(!o3.skipped, "--full 应强制全量");
+        // 改文件 → 检测到变更 → 全量
+        fs::write(work.join("a.txt"), "aabbcc").unwrap();
+        let o4 = run_build(&cfg, wd, &log).unwrap();
+        assert!(!o4.skipped, "文件已变更应重新构建");
         fs::remove_dir_all(log.parent().unwrap()).ok();
     }
 

@@ -510,6 +510,7 @@ impl GuiApp {
             name: if dlg.name.trim().is_empty() { id.clone() } else { dlg.name.trim().to_string() },
             remark: dlg.remark.trim().to_string(),
             services: vec![],
+            workdir: None,
         });
         if let Err(e) = self.store.save() {
             self.store.data.projects.pop(); // 回滚内存，保持与磁盘一致
@@ -549,15 +550,22 @@ impl GuiApp {
             return;
         }
         let proj_id = dlg.proj.clone();
-        let cfg = ServiceCfg {
-            id: id.clone(),
-            name: if dlg.name.trim().is_empty() { id.clone() } else { dlg.name.trim().to_string() },
-            command,
-            workdir: dlg.workdir.trim().to_string(),
-            env,
-        };
         let editing = dlg.editing;
         let orig_id = dlg.orig_id.clone();
+        // 以现有配置为基底：编辑时保留 GUI 暂未编辑的字段（port/depends_on/build_command 等），新增时用默认值
+        let mut cfg = if editing {
+            self.store
+                .find_project(&proj_id)
+                .and_then(|p| p.services.iter().find(|s| s.id == orig_id).cloned())
+                .unwrap_or_default()
+        } else {
+            ServiceCfg::default()
+        };
+        cfg.id = id.clone();
+        cfg.name = if dlg.name.trim().is_empty() { id.clone() } else { dlg.name.trim().to_string() };
+        cfg.command = command;
+        cfg.workdir = dlg.workdir.trim().to_string();
+        cfg.env = env;
         let Some(proj) = self.store.find_project_mut(&proj_id) else {
             self.toast(format!("未找到项目 \"{}\"", proj_id), true);
             self.dlg_svc = Some(dlg);
@@ -633,7 +641,75 @@ fn load_cjk_fonts(ctx: &egui::Context) {
     }
 }
 
+// ---------------- 单实例限制 ----------------
+// 命名互斥体（Global 命名空间，机器级唯一）：进程退出内核自动释放，无残留锁问题。
+// 第二个实例：弹提示框 → 尝试把已有窗口还原并置前 → 退出。
+#[cfg(windows)]
+mod single_instance {
+    use std::iter::once;
+    use std::ptr;
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+
+    extern "system" {
+        fn CreateMutexW(lpMutexAttributes: *mut core::ffi::c_void, bInitialOwner: i32, lpName: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;
+        fn ShowWindow(hWnd: isize, nCmdShow: i32) -> i32;
+        fn SetForegroundWindow(hWnd: isize) -> i32;
+        fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(once(0)).collect()
+    }
+
+    /// 返回 false 表示已有实例在运行（调用方应直接退出）
+    pub fn acquire() -> bool {
+        let name = wide("Global\\ServicePilot.ManagementConsole");
+        let handle = unsafe { CreateMutexW(ptr::null_mut(), 1, name.as_ptr()) };
+        // handle 为 0 表示创建失败（权限等异常），放行启动比误拦更安全
+        if handle == 0 {
+            return true;
+        }
+        // 故意不 CloseHandle：句柄存活期即互斥期，进程退出时由内核回收
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            notify_and_activate();
+            return false;
+        }
+        true
+    }
+
+    fn notify_and_activate() {
+        let title = wide("ServicePilot 管理台");
+        // 先尝试把已有窗口还原/置前，再弹提示（无窗口时仅提示）
+        let hwnd = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        let text = wide("ServicePilot 管理台已在运行，不能同时打开多个实例。");
+        let caption = wide("ServicePilot");
+        unsafe { MessageBoxW(0, text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+    }
+}
+
+#[cfg(not(windows))]
+mod single_instance {
+    pub fn acquire() -> bool {
+        true
+    }
+}
+
 fn main() -> eframe::Result {
+    if !single_instance::acquire() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1160.0, 760.0]).with_min_inner_size([900.0, 560.0]),
         ..Default::default()

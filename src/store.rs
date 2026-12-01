@@ -51,6 +51,9 @@ pub struct Project {
     /// 绑定的工作空间（本地工作目录）：版本历史/待提交变更查询的根目录（可选）
     #[serde(default)]
     pub workdir: Option<String>,
+    /// 项目级反向代理监听器（v1.0.17 起；旧配置无此字段 → 空）
+    #[serde(default)]
+    pub proxy_listeners: Vec<crate::proxy::ProxyListener>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -242,8 +245,8 @@ mod tests {
     #[test]
     fn resolve_project_prefers_exact_id() {
         let mut st = Store { path: PathBuf::from("unused"), data: ConfigData::default(), warning: None };
-        st.data.projects.push(Project { id: "src".into(), name: "源".into(), remark: String::new(), services: vec![], workdir: None });
-        st.data.projects.push(Project { id: "src-copy".into(), name: "副本".into(), remark: String::new(), services: vec![], workdir: None });
+        st.data.projects.push(Project { id: "src".into(), name: "源".into(), remark: String::new(), services: vec![], workdir: None, proxy_listeners: Vec::new() });
+        st.data.projects.push(Project { id: "src-copy".into(), name: "副本".into(), remark: String::new(), services: vec![], workdir: None, proxy_listeners: Vec::new() });
         // 精确命中不被前缀多义拦截
         assert_eq!(st.resolve_project("src").unwrap().id, "src");
         assert_eq!(st.resolve_project("src-copy").unwrap().id, "src-copy");
@@ -275,7 +278,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let mut st =
             Store { path: dir.join("config.json"), data: ConfigData::default(), warning: None };
-        let mut p = Project { id: "t".into(), name: "T".into(), remark: String::new(), services: vec![], workdir: None };
+        let mut p = Project { id: "t".into(), name: "T".into(), remark: String::new(), services: vec![], workdir: None, proxy_listeners: Vec::new() };
         for id in ids {
             p.services.push(svc(id, 0)); // order 全 0：模拟历史数据，靠 move 归一
         }
@@ -337,7 +340,7 @@ mod tests {
     fn move_project_to_reorders_and_clamps() {
         let mut st = Store { path: PathBuf::from("unused"), data: ConfigData::default(), warning: None };
         for id in ["p1", "p2", "p3"] {
-            st.data.projects.push(Project { id: id.into(), name: id.into(), remark: String::new(), services: vec![], workdir: None });
+            st.data.projects.push(Project { id: id.into(), name: id.into(), remark: String::new(), services: vec![], workdir: None, proxy_listeners: Vec::new() });
         }
         // p1 移到最后（越界收敛）
         st.move_project_to("p1", 99).unwrap();

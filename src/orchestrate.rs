@@ -4,6 +4,7 @@
 //! - 任一服务启动失败：给出明确错误，并回滚停止本次已拉起的服务（不动先前已在运行的服务）
 //! - 一键停止：按依赖逆序停止
 
+use crate::activity::Phase;
 use crate::manager::{Manager, RunState, ServiceKey};
 use crate::store::Project;
 use std::net::TcpStream;
@@ -175,6 +176,10 @@ fn wait_ready(
     let start = Instant::now();
     let mut last_tick = 0u64;
     loop {
+        // 用户点了「停止」：中止就绪等待，交由编排层回滚（真正终止已拉起的进程）
+        if crate::activity::cancel_requested(&key.display()) {
+            return Err("启动已取消（用户终止），已中止就绪等待".to_string());
+        }
         mgr.poll();
         if let Some((RunState::Exited(code), _, _)) = mgr.state_of(key) {
             return Err(format!(
@@ -205,6 +210,9 @@ fn wait_ready(
 
 fn wait_stable(mgr: &mut Manager, key: &ServiceKey) -> Result<(), String> {
     std::thread::sleep(Duration::from_millis(STABILITY_MS));
+    if crate::activity::cancel_requested(&key.display()) {
+        return Err("启动已取消（用户终止）".to_string());
+    }
     mgr.poll();
     if let Some((RunState::Exited(code), _, _)) = mgr.state_of(key) {
         return Err(format!(
@@ -269,13 +277,17 @@ pub fn start_project(
             }
         }
 
-        // 就绪判定
-        let r = if let Some(port) = s.port {
-            let secs = s.wait_secs.unwrap_or(DEFAULT_WAIT_SECS);
-            ev(StepEvent::milestone(Step::WaitingPort(key.display(), port, secs), Progress { done, total }));
-            wait_ready(mgr, &key, port, secs, &mut ev, Progress { done, total })
-        } else {
-            wait_stable(mgr, &key)
+        // 就绪判定：期间登记为「启动中」——一键编排会长期持有 Manager 锁，
+        // 界面靠这份登记才能显示「启动中」并提供可用的停止按钮
+        let r = {
+            let _g = crate::activity::guard(&key.display(), Phase::Starting);
+            if let Some(port) = s.port {
+                let secs = s.wait_secs.unwrap_or(DEFAULT_WAIT_SECS);
+                ev(StepEvent::milestone(Step::WaitingPort(key.display(), port, secs), Progress { done, total }));
+                wait_ready(mgr, &key, port, secs, &mut ev, Progress { done, total })
+            } else {
+                wait_stable(mgr, &key)
+            }
         };
         if let Err(e) = r {
             ev(StepEvent::milestone(Step::Failed(key.display(), e), Progress { done, total }));
@@ -378,7 +390,7 @@ mod tests {
     }
 
     fn proj(services: Vec<ServiceCfg>) -> Project {
-        Project { id: "t".into(), name: "T".into(), remark: String::new(), services, workdir: None }
+        Project { id: "t".into(), name: "T".into(), remark: String::new(), services, workdir: None, proxy_listeners: Vec::new() }
     }
 
     fn ids(proj: &Project, order: &[usize]) -> Vec<String> {
