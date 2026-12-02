@@ -1,0 +1,63 @@
+/* 纯函数单测：node tests/run.mjs
+   覆盖：webpack 进度折叠、日志级别判定、ANSI 解析、模糊匹配 */
+import { spCollapseLines } from "../src/lib/logcollapse.js";
+import { spLineClass } from "../src/lib/loglevel.js";
+import { ansiToTokens, ansiHasVisible } from "../src/lib/ansi.js";
+import { fuzzyScore } from "../src/lib/fuzzy.js";
+import { stateText, fmtUptime } from "../src/lib/format.js";
+
+let pass = 0, fail = 0;
+function eq(name, actual, expected) {
+  const a = JSON.stringify(actual), e = JSON.stringify(expected);
+  if (a === e) { pass++; }
+  else { fail++; console.error(`✗ ${name}\n  期望: ${e}\n  实际: ${a}`); }
+}
+
+// ---- webpack 进度折叠 ----
+{
+  const { items, inProgress } = spCollapseLines(
+    ["[webpack.Progress] 10% setup", "normal line", "[webpack.Progress] 89% emit"], false);
+  eq("折叠:连续进度合并为一条", items.length, 3);
+  eq("折叠:进度摘要剥离标记", items[0], { kind: "progress", text: "10% setup" });
+  eq("折叠:普通行原样", items[1], { kind: "text", text: "normal line" });
+  eq("折叠:末尾进度态", inProgress, true);
+  const { items: items2 } = spCollapseLines(["[webpack.Progress] 92%"], true);
+  eq("折叠:跨批次继续", items2.length, 1);
+}
+
+// ---- 日志级别 ----
+eq("级别:ERROR 字段标红", spLineClass("[main] ERROR boom"), "log-line err");
+eq("级别:WARN 字段琥珀", spLineClass("2026-01-01 WARN something"), "log-line warn");
+eq("级别:INFO 不判色", spLineClass("INFO all good"), "log-line");
+eq("级别:正文 error 不误判 INFO", spLineClass("DEBUG done, 0 errors"), "log-line");
+eq("兜底:无级别字段含 ERROR", spLineClass("java.lang.Exception: boom"), "log-line err");
+eq("兜底:普通行", spLineClass("hello world"), "log-line");
+
+// ---- ANSI ----
+{
+  const toks = ansiToTokens("\x1b[32mOK\x1b[0m plain");
+  eq("ANSI:token 数", toks.length, 2);
+  eq("ANSI:绿色 token", toks[0].t + toks[0].s.includes("rgb(35, 209, 139)"), "OKtrue");
+  eq("ANSI:复位后无样式", toks[1].s, "");
+  eq("ANSI:纯转义不可见", ansiHasVisible("\x1b[0m"), false);
+  eq("ANSI:空格算可见", ansiHasVisible(" "), true);
+  const t256 = ansiToTokens("\x1b[38;5;196mX");
+  // 196=纯红 rgb(255,0,0)，无背景且亮度 <120 → 可读性钳制等比提亮（与原版行为一致）
+  eq("ANSI:256 色解析", t256[0].s.includes("rgb(360, 0, 0)"), true);
+}
+function ansi256_not_needed() {}
+
+// ---- 模糊匹配 ----
+eq("模糊:前缀", fuzzyScore("npm", "npm run dev") === 100, true);
+eq("模糊:子串", fuzzyScore("run", "npm run dev") === 60, true);
+eq("模糊:子序列", fuzzyScore("nrd", "npm run dev") >= 30, true);
+eq("模糊:不命中", fuzzyScore("zzz", "npm run dev"), -1);
+
+// ---- 状态文本 ----
+eq("状态:运行中", stateText({ state: "running" }), "运行中");
+eq("状态:已退出含码", stateText({ state: "exited", exit_code: 1 }), "已退出(1)");
+eq("状态:构建中", stateText({ state: "stopped", phase: "building" }), "构建中");
+eq("时长:hh:mm:ss", fmtUptime(3661), "01:01:01");
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

@@ -444,13 +444,14 @@ src-tauri/            Tauri 图形化管理台（正式 GUI）
 ├── tauri.conf.json    窗口与打包配置（WebView2、暗色、1220×800、禁用原生拖放）
 ├── capabilities/      Tauri v2 能力声明
 └── icons/             应用图标（icon.ico 多尺寸 / tray.png 托盘专用）
-ui/                   Tauri 前端（纯静态，免构建）
-├── index.html         布局骨架（含主题预应用脚本，防启动闪烁；服务页/项目页为 <template>）
-├── app.css            主题 token 化样式（dark 默认 / light 覆盖；含标签栏样式）
-├── app.js             渲染与 IPC 调用逻辑（多标签页：每页独立 DOM/状态，切换仅显隐；
-│                       含设置与状态变化通知）
-└── term.js            终端会话面板（会话标签页/输出流/命令历史/中断）
-scripts/package.ps1    发布目录组装（编译 + 部署改名 + 附文档，不动 data/）
+web/                  Tauri 前端（Vue 3 + Arco Design + Vite 构建产物 dist/）
+├── src/App.vue       应用骨架（侧栏 + 多标签页宿主 + 全局弹窗）
+├── src/components/   视图组件（服务页 / 项目首页 / 终端面板 / 各弹窗）
+├── src/stores/       全局状态层（轮询 / 动作 / 标签页 / 终端会话）
+├── src/lib/          纯函数层（日志级别 / ANSI 解析 / 进度折叠 / 模糊匹配，node 可单测）
+└── tests/run.mjs     纯函数单测（npm test）
+ui/                   旧版原生 JS 前端（已被 web/ 取代，保留作迁移参考，可安全删除）
+scripts/package.ps1   发布目录组装（前端构建 + 编译 + 部署改名 + 附文档，不动 data/）
 ```
 
 关键机制：

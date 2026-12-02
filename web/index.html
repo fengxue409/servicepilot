@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ServicePilot 管理台</title>
+  <script>
+    // 防主题闪烁：localStorage 预应用上次主题（权威值在后端 settings.json）
+    try { const t = localStorage.getItem("sp-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+    // 视觉效果预判定（必须在 CSS 加载前定下，避免"先玻璃后实心"的闪烁）：
+    // 用户偏好 on/off 优先；auto 时跟随系统"减少透明度"偏好，内核不支持 backdrop-filter 也自动关闭
+    try {
+      const fx = localStorage.getItem("sp-effects");
+      let on = fx === "on";
+      if (fx !== "on" && fx !== "off") {
+        const reduce = matchMedia("(prefers-reduced-transparency: reduce)").matches;
+        const ok = CSS.supports("backdrop-filter", "blur(1px)") || CSS.supports("-webkit-backdrop-filter", "blur(1px)");
+        on = !reduce && ok;
+      }
+      document.documentElement.dataset.effects = on ? "on" : "off";
+    } catch (e) { document.documentElement.dataset.effects = "on"; }
+    // 消除 WebView2 首帧白闪：按主题先铺底色（与 theme.css 的 --sp-bg-page 一致）
+    document.documentElement.style.background =
+      document.documentElement.dataset.theme === "light" ? "#eef1f6" : "#0d1015";
+  </script>
+  <style>
+    /* 启动层内联：不依赖 JS/CSS 加载，窗口一显示就是完整画面而非黑/空白 */
+    #boot-splash {
+      position: fixed; inset: 0; z-index: 2147483647;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+      background: radial-gradient(720px 480px at 20% 0%, rgba(70,115,255,.22), transparent 62%), #0d1015;
+      color: #eceef2;
+      font-family: "IBM Plex Sans", "Microsoft YaHei UI", sans-serif;
+      transition: opacity .42s cubic-bezier(.2,.7,.2,1);
+    }
+    html[data-theme="light"] #boot-splash {
+      background: radial-gradient(720px 480px at 20% 0%, rgba(70,115,255,.16), transparent 62%), #eef1f6; color: #16191d;
+    }
+    #boot-splash.hide { opacity: 0; pointer-events: none; }
+    .boot-logo { width: 46px; height: 46px; filter: drop-shadow(0 6px 18px rgba(108,150,255,.45)); }
+    .boot-title { font-size: 18px; font-weight: 600; letter-spacing: .02em; }
+    .boot-sub { font-size: 11px; opacity: .55; letter-spacing: .14em; }
+    .boot-bar { width: 180px; height: 3px; border-radius: 999px; background: rgba(127,140,165,.22); overflow: hidden; margin-top: 10px; }
+    .boot-bar i { display: block; width: 38%; height: 100%; border-radius: 999px; background: #6c96ff; animation: boot-slide 1.15s ease-in-out infinite; }
+    html[data-theme="light"] .boot-bar i { background: #1f4fd8; }
+    @keyframes boot-slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(360%); } }
+    @media (prefers-reduced-motion: reduce) { .boot-bar i { animation: none; width: 100%; } #boot-splash { transition-duration: .01s; } }
+  </style>
+</head>
+<body>
+  <div id="boot-splash" aria-hidden="true">
+    <svg class="boot-logo" viewBox="0 0 24 24" aria-hidden="true">
+      <polygon points="12,1.5 2,6.5 12,11.5 22,6.5" fill="#3b63e0"></polygon>
+      <polygon points="2,11.5 12,16.5 22,11.5 22,13.9 12,18.9 2,13.9" fill="#c9d6f5"></polygon>
+      <polygon points="2,16.5 12,21.5 22,16.5 22,18.9 12,23.9 2,18.9" fill="#8fa8e8"></polygon>
+    </svg>
+    <div class="boot-title">ServicePilot</div>
+    <div class="boot-sub">正在启动管理台</div>
+    <div class="boot-bar"><i></i></div>
+  </div>
+  <div id="app"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

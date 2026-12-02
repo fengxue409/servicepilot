@@ -13,8 +13,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crash;
 mod gitbash;
 mod settings;
+mod startup;
 mod term;
 mod updater;
 mod webview_watchdog;
@@ -1516,7 +1518,12 @@ fn main() {
             // 恢复上次窗口位置/模式/尺寸/所在屏幕（屏不可用或数据损坏时回退默认居中）
             if let Some(w) = app.get_webview_window("main") {
                 window_state::restore(&w, &app.state::<AppState>().data_dir);
+                let _ = &w; // 窗口状态恢复完成后，显示交由前端 ready 信号 + 兜底定时器
             }
+            // 兜底：页面事件/前端就绪信号丢失时仍能显示，避免窗口永久隐藏
+            startup::schedule_fallback(app.handle().clone());
+            // 加载超时兜底：12 秒未完成加载 → 写错误日志并退出
+            startup::schedule_load_check(app.handle().clone(), app.state::<AppState>().data_dir.clone());
             // WebView2 渲染进程挂死看门狗：窗口可见但心跳长时间缺失时自动重载主视图，
             // 消除「长时间运行后界面黑屏只能重启」的问题（详见 webview_watchdog 模块注释）
             let ui_alive = app.state::<AppState>().ui_alive.clone();
@@ -1585,6 +1592,11 @@ fn main() {
             get_settings,
             set_settings,
             ui_heartbeat,
+            window_ready,
+            report_fatal_error,
+            window_minimize,
+            window_toggle_maximize,
+            window_start_resize,
             app_version,
             check_update,
             prepare_update,
@@ -1671,6 +1683,58 @@ fn show_main(app: &tauri::AppHandle) {
 #[tauri::command]
 fn ui_heartbeat(state: tauri::State<AppState>) {
     state.ui_alive.beat();
+}
+
+/// 前端入口脚本已执行：标记页面加载成功并立即显示主窗口（幂等）
+#[tauri::command]
+fn window_ready(app: tauri::AppHandle) {
+    startup::mark_page_loaded();
+    startup::reveal(&app);
+}
+
+/// 前端未捕获异常：写带时间戳的错误日志并退出应用
+#[tauri::command]
+fn report_fatal_error(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    kind: String,
+    message: String,
+    detail: String,
+) {
+    crash::report(&app, &state.data_dir, &kind, &message, &detail);
+}
+
+/// 前端自绘标题栏的窗口控制：最小化 / 最大化还原
+#[tauri::command]
+fn window_minimize(window: tauri::Window) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: tauri::Window) {
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    } else {
+        let _ = window.maximize();
+    }
+}
+
+/// 前端自绘标题栏的边缘缩放：8 向拖拽（Tauri 原生拖拽，避免 JS 计算尺寸）
+#[tauri::command]
+fn window_start_resize(window: tauri::Window, edge: String) {
+    use tauri_runtime::ResizeDirection;
+    let e = match edge.as_str() {
+        "top" => ResizeDirection::North,
+        "bottom" => ResizeDirection::South,
+        "left" => ResizeDirection::West,
+        "right" => ResizeDirection::East,
+        "top-left" => ResizeDirection::NorthWest,
+        "top-right" => ResizeDirection::NorthEast,
+        "bottom-left" => ResizeDirection::SouthWest,
+        "bottom-right" => ResizeDirection::SouthEast,
+        _ => return,
+    };
+    let _ = window.start_resize_dragging(e);
 }
 
 /// 应用版本号（来自 Cargo.toml，侧栏左下角展示）

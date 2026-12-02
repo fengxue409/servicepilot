@@ -11,6 +11,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# 自绘标题栏的 8 向边缘缩放（start_resize_dragging 的方向枚举来自此 crate）
+tauri-runtime = "2"
 # 单实例：第二个实例启动时通知已有实例唤起主窗口后自行退出（更新接力依赖
 # SP_UPDATE_RELAUNCH 延迟 1.5s 等旧进程退出，与本插件互斥体释放配合正常）
 tauri-plugin-single-instance = "2"

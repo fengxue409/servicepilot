@@ -49,12 +49,26 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 
 # ---- 编译（合并版：只编译 src-tauri，CLI 逻辑在核心库中一并编入） ----
 if (-not $SkipBuild) {
-    Write-Host '[1/2] 编译合并版单文件 (release)...' -ForegroundColor Gray
+    Write-Host '[1/3] 构建前端 (Vue 3 + Arco Design)...' -ForegroundColor Gray
+    $webDir = Join-Path $root 'web'
+    if (-not (Test-Path (Join-Path $webDir 'package.json'))) { throw "缺少前端工程目录: $webDir" }
+    if (-not (Test-Path (Join-Path $webDir 'node_modules'))) {
+        Write-Host '  首次构建：安装前端依赖 (npm install)...' -ForegroundColor Gray
+        Push-Location $webDir
+        try { npm install --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { throw 'npm install 失败' } }
+        finally { Pop-Location }
+    }
+    Push-Location $webDir
+    try { npm run build; if ($LASTEXITCODE -ne 0) { throw '前端构建失败 (npm run build)' } }
+    finally { Pop-Location }
+    if (-not (Test-Path (Join-Path $webDir 'dist\index.html'))) { throw '前端构建产物缺失: web/dist/index.html' }
+
+    Write-Host '[2/3] 编译合并版单文件 (release)...' -ForegroundColor Gray
     & cargo build --release --manifest-path (Join-Path $root 'src-tauri\Cargo.toml')
     if ($LASTEXITCODE -ne 0) { throw "合并版编译失败（exit $LASTEXITCODE）" }
 }
 else {
-    Write-Host '[1/2] 跳过编译（-SkipBuild）' -ForegroundColor Gray
+    Write-Host '[1/3] 跳过前端构建与编译（-SkipBuild）' -ForegroundColor Gray
 }
 
 # ---- 定位产物 ----
@@ -62,7 +76,7 @@ $exeSrc = Join-Path $root 'src-tauri\target\release\servicepilot-tauri.exe'
 if (-not (Test-Path $exeSrc)) { throw "缺少构建产物: $exeSrc" }
 
 # ---- 组装目录 ----
-Write-Host '[2/2] 组装发布目录...' -ForegroundColor Gray
+Write-Host '[3/3] 组装发布目录...' -ForegroundColor Gray
 if (-not [System.IO.Path]::IsPathRooted($OutDir)) {
     $OutDir = Join-Path $root $OutDir
 }

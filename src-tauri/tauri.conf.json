@@ -4,7 +4,10 @@
   "version": "1.0.17",
   "identifier": "com.servicepilot.console",
   "build": {
-    "frontendDist": "../ui"
+    "beforeDevCommand": "cd ../web && npm run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "cd ../web && npm run build",
+    "frontendDist": "../web/dist"
   },
   "app": {
     "withGlobalTauri": true,
@@ -17,6 +20,8 @@
         "minHeight": 620,
         "center": true,
         "theme": "Dark",
+        "decorations": false,
+        "visible": false,
         "dragDropEnabled": false,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion"
       }
