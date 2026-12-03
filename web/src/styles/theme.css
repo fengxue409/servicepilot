@@ -976,6 +976,8 @@ body {
 .px-path { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .px-path .arco-checkbox { flex: none; }
 .px-path .arco-input-wrapper { flex: 1; min-width: 0; }
+.px-route-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.px-route-head .arco-select-view-single { width: 108px; flex: none; padding-right: 8px; }
 /* 「添加规则」：虚线供给钮，hover 转强调色 */
 .px-add {
   width: 100%; margin-top: 10px; border-style: dashed;
@@ -1079,8 +1081,12 @@ body {
 }
 
 /* 工作空间状态 */
-.ws-status { font-size: var(--sp-text-sm); margin-top: 4px; color: var(--sp-ink-2); }
+.ws-status { font-size: var(--sp-text-sm); color: var(--sp-ink-2); }
 .ws-status.on { color: var(--sp-run); } .ws-status.warn { color: var(--sp-wait); } .ws-status.off { color: var(--sp-ink-3); }
+.ws-box { width: 100%; }
+.ws-row { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; }
+.ws-row .ws-status { flex: 1; min-width: 0; line-height: 22px; }
+.ws-ops { display: flex; gap: 4px; flex: none; }
 .ws-row { display: flex; gap: 6px; }
 
 /* ---- Arco 浮层：弹窗为更实的玻璃（可读性优先），菜单/下拉保持实心 ---- */

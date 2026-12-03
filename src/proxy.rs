@@ -18,8 +18,14 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::sync::Once;
+use tokio::io::AsyncRead;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio_rustls::{TlsAcceptor, rustls};
+
+/// 响应体统一别名：body 错误用 boxed trait object（hyper 1.13 不再公开 Error 构造器，
+/// 本地文件流的 io 错误无法转成 hyper::Error；body 错误只需满足 Into<Box<dyn Error>>）
+type BodyErr = Box<dyn std::error::Error + Send + Sync>;
+type RespBody = BoxBody<Bytes, BodyErr>;
 
 /// 回环护栏头：转发时注入实例 id，收到同 id 请求立即拒绝（防 hosts 误配死循环）
 const HOP_HEADER: &str = "x-sp-proxy-hop";
@@ -33,11 +39,24 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct ProxyRule {
-    /// 匹配前缀（须以 / 开头，按路径段匹配：/vmock 不命中 /vmock123）
+    /// 匹配路径（须以 / 开头，按路径段匹配：/vmock 不命中 /vmock123）
     pub prefix: String,
-    /// 上游目标，如 https://localhost:8080（可带基础路径）
+    /// 规则类型："proxy"（默认，空串兼容旧配置）= 转发上游；"file" = 本地文件下载
+    #[serde(default)]
+    pub kind: String,
+    /// kind=proxy：上游目标，如 https://localhost:8080（可带基础路径）
+    #[serde(default)]
     pub target: String,
-    /// 命中后剥离前缀（/vmock/test → /test）
+    /// kind=file：本地文件绝对路径
+    #[serde(default)]
+    pub file_path: String,
+    /// kind=file：下载文件名（空 = 取文件真实名；非 ASCII 自动走 filename* UTF-8）
+    #[serde(default)]
+    pub download_name: String,
+    /// 匹配模式："prefix"（默认，空串兼容旧配置）= 前缀匹配，最长优先；"exact" = 精确匹配完整路径
+    #[serde(default)]
+    pub match_type: String,
+    /// 命中后剥离前缀（/vmock/test → /test）——仅转发规则有意义
     #[serde(default = "default_true")]
     pub strip_prefix: bool,
     /// 非空时前缀替换为该值（/vmock/test → /api/test），优先于 strip_prefix
@@ -114,7 +133,23 @@ pub fn validate_listener(l: &ProxyListener) -> Result<(), String> {
         if !r.prefix.starts_with('/') {
             return Err(format!("匹配前缀必须以 / 开头: \"{}\"", r.prefix));
         }
-        check_target(&r.target)?;
+        match r.match_type.as_str() {
+            "" | "prefix" | "exact" => {}
+            other => return Err(format!("未知匹配模式: \"{other}\"")),
+        }
+        if r.kind == "file" {
+            let p = r.file_path.trim();
+            if p.is_empty() {
+                return Err(format!("规则 {} 为文件规则，必须填写本地文件路径", r.prefix));
+            }
+            if !std::path::Path::new(p).is_file() {
+                return Err(format!("本地文件不存在: {p}"));
+            }
+        } else if r.kind == "proxy" || r.kind.is_empty() {
+            check_target(&r.target)?;
+        } else {
+            return Err(format!("未知规则类型: \"{}\"", r.kind));
+        }
     }
     if l.fallback.mode == "passthrough" {
         if l.fallback.target.trim().is_empty() {
@@ -458,12 +493,12 @@ async fn run_listener(id: String, proj: String, l: ProxyListener, shared: Arc<Sh
 struct ConnCtx {
     listener: ProxyListener,
     proj: String,
-    client: Client<HttpsConnector<HttpConnector>, BoxBody<Bytes, hyper::Error>>,
+    client: Client<HttpsConnector<HttpConnector>, RespBody>,
     shared: Arc<Shared>,
     remote: std::net::SocketAddr,
 }
 
-fn build_client(allow_invalid: bool) -> Result<Client<HttpsConnector<HttpConnector>, BoxBody<Bytes, hyper::Error>>, String> {
+fn build_client(allow_invalid: bool) -> Result<Client<HttpsConnector<HttpConnector>, RespBody>, String> {
     let mut http = HttpConnector::new();
     http.set_connect_timeout(Some(CONNECT_TIMEOUT));
     http.set_nodelay(true);
@@ -477,7 +512,7 @@ fn build_client(allow_invalid: bool) -> Result<Client<HttpsConnector<HttpConnect
     let https = HttpsConnector::from((http, tokio_native_tls::TlsConnector::from(tls)));
     Ok(Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(30))
-        .build::<_, BoxBody<Bytes, hyper::Error>>(https))
+        .build::<_, RespBody>(https))
 }
 
 /// 路径段感知的前缀匹配：/vmock 不命中 /vmock123，命中 /vmock 与 /vmock/…
@@ -490,6 +525,155 @@ fn path_matches(path: &str, prefix: &str) -> bool {
     }
     let rest = &path[prefix.len()..];
     rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/')
+}
+
+/// 规则匹配：exact = 精确匹配完整路径（/a/b 与 /a/b/ 等价）；prefix = 走前缀段匹配
+fn rule_matches(path: &str, r: &ProxyRule) -> bool {
+    if r.match_type == "exact" {
+        let base = r.prefix.trim_end_matches('/');
+        return path == r.prefix || (path == format!("{base}/") && !base.is_empty());
+    }
+    path_matches(path, &r.prefix)
+}
+
+/// 常见扩展名 → Content-Type（未识别一律 application/octet-stream）
+fn guess_mime(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "exe" | "dll" | "sys" => "application/vnd.microsoft.portable-executable",
+        "msi" => "application/x-msi",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "apk" => "application/vnd.android.package-archive",
+        "dmg" => "application/x-apple-diskimage",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "xml" => "text/xml",
+        "txt" | "log" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "wasm" => "application/wasm",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Content-Disposition：ASCII 回退名 + filename* UTF-8 百分号编码（支持中文文件名）
+fn content_disposition(name: &str) -> String {
+    let fallback: String = name.chars().map(|c| if c.is_ascii_graphic() { c } else { '_' }).collect();
+    let mut encoded = String::with_capacity(name.len() * 3);
+    for b in name.bytes() {
+        if b.is_ascii_graphic() && b != b'"' && b != b'\\' && b != b'%' {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// 本地文件流式响应体：在 poll_read 上直接分块读文件，大文件不全量进内存
+struct FileBody {
+    file: tokio::fs::File,
+}
+
+impl hyper::body::Body for FileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut rb = tokio::io::ReadBuf::new(&mut buf);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut rb) {
+            std::task::Poll::Ready(Ok(())) => {
+                let n = rb.filled().len();
+                if n == 0 {
+                    std::task::Poll::Ready(None)
+                } else {
+                    std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::copy_from_slice(rb.filled())))))
+                }
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// 文件规则响应：流式回写本地文件，正确的 Content-Type / Content-Length /
+/// Content-Disposition（attachment + UTF-8 文件名）。仅允许 GET/HEAD。
+/// 文件不存在或打不开 → 404；元数据读取失败 → 500。
+async fn serve_local_file(
+    ctx: &ConnCtx,
+    method: hyper::Method,
+    full_path: &str,
+    r: &ProxyRule,
+    start: &Instant,
+) -> Result<Response<RespBody>, hyper::Error> {
+    let label = format!("file {}", r.prefix);
+    if method != hyper::Method::GET && method != hyper::Method::HEAD {
+        record(ctx, method.as_str(), full_path, 405, start, &label, "", "文件规则仅支持 GET/HEAD");
+        return Ok(local_response(StatusCode::METHOD_NOT_ALLOWED, "ServicePilot: 文件规则仅支持 GET/HEAD 请求"));
+    }
+    let p = r.file_path.trim();
+    let file = match tokio::fs::File::open(p).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound { "文件不存在" } else { "文件打开失败" };
+            record(ctx, method.as_str(), full_path, 404, start, &label, p, &format!("{msg}: {e}"));
+            return Ok(local_response(
+                StatusCode::NOT_FOUND,
+                format!("ServicePilot: {msg}\n{p}\n{e}").as_str(),
+            ));
+        }
+    };
+    let meta = match file.metadata().await {
+        Ok(m) => m,
+        Err(e) => {
+            record(ctx, method.as_str(), full_path, 500, start, &label, p, &format!("文件元数据读取失败: {e}"));
+            return Ok(local_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ServicePilot: 文件元数据读取失败\n{p}\n{e}").as_str(),
+            ));
+        }
+    };
+    let size = meta.len();
+    let name = if r.download_name.trim().is_empty() {
+        std::path::Path::new(p)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "download.bin".into())
+    } else {
+        r.download_name.trim().to_string()
+    };
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", guess_mime(p))
+        .header("content-disposition", content_disposition(&name))
+        .header("content-length", size.to_string())
+        .header("accept-ranges", "none")
+        .body(if method == hyper::Method::HEAD {
+            Full::new(Bytes::new()).map_err(|e| match e {}).boxed()
+        } else {
+            FileBody { file }.map_err(|e| Box::new(e) as BodyErr).boxed()
+        })
+        .unwrap();
+    record(ctx, method.as_str(), full_path, 200, start, &label, p, "");
+    Ok(resp)
 }
 
 /// 前缀重写：rewrite_prefix 非空 → 前缀替换；否则 strip_prefix → 剥离
@@ -557,7 +741,7 @@ fn filter_response_headers(headers: &mut HeaderMap<HeaderValue>, force_cors: boo
     }
 }
 
-fn local_response(status: StatusCode, text: &str) -> Response<BoxBody<Bytes, hyper::Error>> {
+fn local_response(status: StatusCode, text: &str) -> Response<RespBody> {
     Response::builder()
         .status(status)
         .header("content-type", "text/plain; charset=utf-8")
@@ -567,7 +751,7 @@ fn local_response(status: StatusCode, text: &str) -> Response<BoxBody<Bytes, hyp
 
 /// 核心转发：最长前缀匹配 → 兜底 → 上游请求 → 响应回写 + 历史记录；
 /// WebSocket 等升级请求走 101 双向隧道（P3）
-async fn forward(mut req: Request<Incoming>, ctx: ConnCtx) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
+async fn forward(mut req: Request<Incoming>, ctx: ConnCtx) -> Result<Response<RespBody>, hyper::Error> {
     let start = Instant::now();
     let l = &ctx.listener;
     let method = req.method().clone();
@@ -584,12 +768,16 @@ async fn forward(mut req: Request<Incoming>, ctx: ConnCtx) -> Result<Response<Bo
         return Ok(local_response(StatusCode::BAD_GATEWAY, "ServicePilot: 检测到代理回环（请检查兜底目标是否填了伪装域名/本机地址）"));
     }
 
-    // 最长前缀优先匹配
+    // 最长前缀优先匹配（exact 规则按完整路径精确命中，仍按前缀长度定优先级）
     let hit = l
         .rules
         .iter()
-        .filter(|r| path_matches(&path, &r.prefix))
+        .filter(|r| rule_matches(&path, r))
         .max_by_key(|r| r.prefix.len());
+    // 文件规则：直接本地回源下载，不构造上游请求（req 的 body 无需消费）
+    if let Some(r) = hit.filter(|r| r.kind == "file") {
+        return serve_local_file(&ctx, method.clone(), &full_path, r, &start).await;
+    }
     let (url, hit_label) = match hit {
         Some(r) => match check_target(&r.target) {
             Ok(_) => (build_url(&r.target, &rewritten_path(&path, r), query.as_deref()), format!("prefix {}", r.prefix)),
@@ -716,7 +904,7 @@ async fn forward(mut req: Request<Incoming>, ctx: ConnCtx) -> Result<Response<Bo
         rh.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
     }
     *hr.headers_mut().unwrap() = rh;
-    let out = hr.body(resp.into_body().boxed()).unwrap();
+    let out = hr.body(resp.into_body().map_err(|e| Box::new(e) as BodyErr).boxed()).unwrap();
     record(&ctx, method.as_str(), &full_path, status.as_u16(), &start, &hit_label, &url, "");
     Ok(out)
 }
@@ -959,7 +1147,7 @@ mod tests {
     fn validate_listener_rejects_loopback_self_port() {
         let mut l = listener_cfg(
             47001,
-            vec![ProxyRule { prefix: "/a".into(), target: "http://127.0.0.1:1".into(), strip_prefix: true, rewrite_prefix: String::new() }],
+            vec![ProxyRule { prefix: "/a".into(), target: "http://127.0.0.1:1".into(), strip_prefix: true, rewrite_prefix: String::new(), ..Default::default() }],
             ProxyFallback { mode: "passthrough".into(), target: "http://127.0.0.1:47001".into() },
         );
         assert!(validate_listener(&l).is_err(), "兜底=本机+同端口必须判回环");
@@ -1050,7 +1238,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut l = listener_cfg(
             47014,
-            vec![ProxyRule { prefix: "/api".into(), target: format!("http://127.0.0.1:{up}"), strip_prefix: true, rewrite_prefix: String::new() }],
+            vec![ProxyRule { prefix: "/api".into(), target: format!("http://127.0.0.1:{up}"), strip_prefix: true, rewrite_prefix: String::new(), ..Default::default() }],
             ProxyFallback { mode: "reject404".into(), target: String::new() },
         );
         l.tls_mode = "auto".into();
@@ -1125,7 +1313,7 @@ mod tests {
                 "proj-ws".into(),
                 listener_cfg(
                     47015,
-                    vec![ProxyRule { prefix: "/ws".into(), target: format!("http://127.0.0.1:{up}"), strip_prefix: true, rewrite_prefix: String::new() }],
+                    vec![ProxyRule { prefix: "/ws".into(), target: format!("http://127.0.0.1:{up}"), strip_prefix: true, rewrite_prefix: String::new(), ..Default::default() }],
                     ProxyFallback { mode: "reject404".into(), target: String::new() },
                 ),
             )],
@@ -1167,7 +1355,7 @@ mod tests {
                 "proj-rp".into(),
                 listener_cfg(
                     47016,
-                    vec![ProxyRule { prefix: "/r".into(), target: format!("http://127.0.0.1:{up}"), strip_prefix: true, rewrite_prefix: String::new() }],
+                    vec![ProxyRule { prefix: "/r".into(), target: format!("http://127.0.0.1:{up}"), strip_prefix: true, rewrite_prefix: String::new(), ..Default::default() }],
                     ProxyFallback { mode: "reject404".into(), target: String::new() },
                 ),
             )],
@@ -1193,7 +1381,7 @@ mod tests {
                 "proj-a".into(),
                 listener_cfg(
                     47011,
-                    vec![ProxyRule { prefix: "/vmock".into(), target: format!("http://127.0.0.1:{up_rule}"), strip_prefix: true, rewrite_prefix: String::new() }],
+                    vec![ProxyRule { prefix: "/vmock".into(), target: format!("http://127.0.0.1:{up_rule}"), strip_prefix: true, rewrite_prefix: String::new(), ..Default::default() }],
                     ProxyFallback { mode: "passthrough".into(), target: format!("http://127.0.0.1:{up_fb}") },
                 ),
             )],
@@ -1232,9 +1420,9 @@ mod tests {
                     listener_cfg(
                         47013,
                         vec![
-                            ProxyRule { prefix: "/vmock".into(), target: "http://127.0.0.1:1".into(), strip_prefix: false, rewrite_prefix: "/api".into() },
+                            ProxyRule { prefix: "/vmock".into(), target: "http://127.0.0.1:1".into(), strip_prefix: false, rewrite_prefix: "/api".into(), ..Default::default() },
                             // 自指规则：目标 = 本监听器 → 第二跳命中回环护栏
-                            ProxyRule { prefix: "/loop".into(), target: "http://127.0.0.1:47013".into(), strip_prefix: true, rewrite_prefix: String::new() },
+                            ProxyRule { prefix: "/loop".into(), target: "http://127.0.0.1:47013".into(), strip_prefix: true, rewrite_prefix: String::new(), ..Default::default() },
                         ],
                         ProxyFallback { mode: "reject404".into(), target: String::new() },
                     ),
@@ -1254,6 +1442,146 @@ mod tests {
         let (st, body) = http_get(47013, "/loop/x", "");
         assert_eq!(st, 502);
         assert!(body.contains("回环"), "自指转发应触发回环护栏: {body}");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 读完整响应（头 + content-length 定长 body），返回 (状态码, 头小写文本, body 字节)
+    fn read_http_full(stream: &mut impl Read) -> (u16, String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).unwrap();
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).to_string();
+        let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let lower = head.to_ascii_lowercase();
+        let len: usize = lower
+            .split("content-length:")
+            .nth(1)
+            .and_then(|s| s.split("\r\n").next().and_then(|v| v.trim().parse().ok()))
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut body).unwrap();
+        }
+        (status, lower, body)
+    }
+
+    #[test]
+    fn validate_listener_file_rules() {
+        let dir = std::env::temp_dir().join(format!("sp-proxy-vf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.exe");
+        std::fs::write(&real, b"mz").unwrap();
+        let mk = |f: Box<dyn Fn(&mut ProxyRule)>| {
+            let mut l = listener_cfg(47101, vec![], ProxyFallback { mode: "reject404".into(), target: String::new() });
+            l.rules.push(ProxyRule { prefix: "/f".into(), ..Default::default() });
+            f(&mut l.rules[0]);
+            l
+        };
+        // 文件规则：路径为空 / 文件不存在 → 拒绝
+        let l = mk(Box::new(|r| {
+            r.kind = "file".into();
+            r.file_path = String::new();
+        }));
+        assert!(validate_listener(&l).is_err(), "文件规则缺路径必须拒绝");
+        let l = mk(Box::new(|r| {
+            r.kind = "file".into();
+            r.file_path = dir.join("missing.exe").to_string_lossy().to_string();
+        }));
+        assert!(validate_listener(&l).is_err(), "文件不存在必须拒绝");
+        // 未知规则类型 / 匹配模式 → 拒绝
+        let l = mk(Box::new(|r| r.kind = "weird".into()));
+        assert!(validate_listener(&l).is_err());
+        let l = mk(Box::new(|r| r.match_type = "regex".into()));
+        assert!(validate_listener(&l).is_err());
+        // 合法文件规则通过
+        let l = mk(Box::new(|r| {
+            r.kind = "file".into();
+            r.file_path = real.to_string_lossy().to_string();
+            r.match_type = "exact".into();
+        }));
+        assert!(validate_listener(&l).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_rule_serves_download_with_headers_and_errors() {
+        let up = echo_upstream();
+        let dir = std::env::temp_dir().join(format!("sp-proxy-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 中文文件名：验证 filename* UTF-8 编码
+        let file = dir.join("zlos安装包-v2.exe");
+        let content: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &content).unwrap();
+        let missing = dir.join("missing-setup.exe");
+        let engine = ProxyEngine::start(
+            &dir,
+            vec![(
+                "proj-file".into(),
+                listener_cfg(
+                    47017,
+                    vec![
+                        // 精确文件规则：/vmock/zlos → 本地 exe 下载
+                        ProxyRule {
+                            prefix: "/vmock/zlos".into(),
+                            kind: "file".into(),
+                            match_type: "exact".into(),
+                            file_path: file.to_string_lossy().to_string(),
+                            download_name: "zlos-desk-client-setup.exe".into(),
+                            ..Default::default()
+                        },
+                        // 文件规则（默认文件名 = 真实名，含中文）指向不存在的文件 → 404
+                        ProxyRule {
+                            prefix: "/vmock/missing".into(),
+                            kind: "file".into(),
+                            match_type: "exact".into(),
+                            file_path: missing.to_string_lossy().to_string(),
+                            ..Default::default()
+                        },
+                        // 前缀转发规则兜住 /vmock 下其余路径
+                        ProxyRule { prefix: "/vmock".into(), target: format!("http://127.0.0.1:{up}"), strip_prefix: true, rewrite_prefix: String::new(), ..Default::default() },
+                    ],
+                    ProxyFallback { mode: "reject404".into(), target: String::new() },
+                ),
+            )],
+        );
+        wait_port(47017);
+        // 命中文件规则：200 + 头三件套 + body 逐字节一致
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", 47017)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        s.write_all(b"GET /vmock/zlos HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").unwrap();
+        let (st, head, body) = read_http_full(&mut s);
+        assert_eq!(st, 200, "文件规则应返回 200");
+        assert!(head.contains("content-type: application/vnd.microsoft.portable-executable"), "exe 应映射专有 MIME: {head}");
+        assert!(head.contains(&format!("content-length: {}", content.len())), "必须带准确 Content-Length");
+        assert!(head.contains("content-disposition: attachment"), "必须是下载响应头: {head}");
+        assert!(head.contains("filename=\"zlos-desk-client-setup.exe\""), "自定义下载名: {head}");
+        assert_eq!(body, content, "文件内容必须逐字节一致");
+        // 带查询串仍精确命中（匹配只看路径）
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", 47017)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        s.write_all(b"GET /vmock/zlos?t=1 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").unwrap();
+        let (st, _, _) = read_http_full(&mut s);
+        assert_eq!(st, 200, "查询串不参与匹配");
+        // 精确规则不吞子路径：/vmock/zlos2 落到前缀转发规则
+        let (st, body) = http_get(47017, "/vmock/zlos2", "");
+        assert_eq!(st, 200);
+        assert_eq!(body, format!("{up}|/zlos2|hop=true"), "精确规则不应吞掉子路径，应交给前缀转发规则");
+        // 文件不存在 → 404 + 提示（真实文件名回填 filename*）
+        let (st, body) = http_get(47017, "/vmock/missing", "");
+        assert_eq!(st, 404, "文件不存在应返回 404");
+        assert!(body.contains("文件不存在"), "404 响应应说明原因: {body}");
+        assert!(body.contains("missing-setup.exe"), "404 响应应带文件路径: {body}");
+        // 历史记录了文件命中
+        std::thread::sleep(Duration::from_millis(300));
+        let hist = engine.history("proj-file", 50);
+        assert!(hist.iter().any(|e| e.hit == "file /vmock/zlos" && e.status == 200), "文件命中应入历史");
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

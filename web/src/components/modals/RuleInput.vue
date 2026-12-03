@@ -1,8 +1,8 @@
 <template>
   <span class="suggest-wrap">
-    <input ref="inpEl" :value="modelValue" class="arco-input arco-input-size-small"
-           :placeholder="placeholder" :style="{ width: width }"
-           @input="onInput" @focus="update" @blur="onBlur" @keydown="onKey" />
+    <a-input :model-value="modelValue" :placeholder="placeholder" :size="size"
+             :style="{ width: width }"
+             @input="onInput" @focus="onFocus" @blur="onBlur" @keydown="onKey" />
     <div v-if="items.length" class="suggest-drop">
       <div v-for="(c, i) in items" :key="c.text + i" class="suggest-item" :class="{ active: i === idx }"
            @mousedown.prevent="accept(i)">
@@ -21,10 +21,10 @@ const props = defineProps({
   placeholder: { type: String, default: "" },
   candidates: { type: Function, required: true }, // () => [{text, label}]
   width: { type: String, default: "100%" },
+  size: { type: String, default: "small" },
 });
 const emit = defineEmits(["update:modelValue"]);
 
-const inpEl = ref(null);
 const items = ref([]);
 const idx = ref(-1);
 
@@ -32,23 +32,25 @@ function hide() {
   items.value = [];
   idx.value = -1;
 }
-function accept(i) {
-  if (i < 0 || i >= items.value.length) return;
-  inpEl.value.value = items.value[i].text;
-  inpEl.value.dispatchEvent(new Event("input", { bubbles: true }));
-  hide();
-}
-function update() {
-  const q = (inpEl.value.value || "").trim().toLowerCase();
+function update(query) {
+  const q = (query ?? props.modelValue ?? "").trim().toLowerCase();
   const all = props.candidates();
   const list = (q ? all.filter((c) => c.text.toLowerCase().includes(q) && c.text.toLowerCase() !== q) : all).slice(0, 8);
   if (!list.length) return hide();
   items.value = list;
   idx.value = -1;
 }
-function onInput(e) {
-  emit("update:modelValue", e.target.value);
+function onFocus() {
   update();
+}
+function onInput(v) {
+  emit("update:modelValue", v);
+  update(v);
+}
+function accept(i) {
+  if (i < 0 || i >= items.value.length) return;
+  emit("update:modelValue", items.value[i].text);
+  hide();
 }
 function onBlur() {
   setTimeout(hide, 120);

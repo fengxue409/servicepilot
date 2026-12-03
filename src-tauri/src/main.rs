@@ -1948,6 +1948,14 @@ fn proxy_listener_save(
     for r in &mut l.rules {
         r.prefix = r.prefix.trim().to_string();
         r.target = r.target.trim().to_string();
+        r.file_path = r.file_path.trim().to_string();
+        r.download_name = r.download_name.trim().to_string();
+        if r.kind.is_empty() {
+            r.kind = "proxy".into();
+        }
+        if r.match_type.is_empty() {
+            r.match_type = "prefix".into();
+        }
     }
     let orig = orig_id.unwrap_or_default();
     // 新增用时间戳短 id；编辑沿用原 id（端口唯一性按 id 排除自身）

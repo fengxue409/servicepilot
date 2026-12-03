@@ -51,6 +51,27 @@ const PORTS = [
   { port: 5173, pid: 9420, name: "node.exe" },
 ];
 
+// 反向代理 mock：让预览能打开代理弹窗、验证列表/编辑视图布局（打包产物不经过此分支）
+const PROXY_LISTENERS = [
+  {
+    proj_id: "frontend", id: "px-1", enabled: true, running: true, error: null,
+    listen_port: 30003, listen_host: "127.0.0.1", domain_hint: "www.example.com",
+    rules: [
+      { prefix: "/vmock", target: "http://127.0.0.1:8080", strip_prefix: true, rewrite_prefix: "", kind: "proxy", match_type: "prefix", file_path: "", download_name: "" },
+      { prefix: "/vmock/zlos", kind: "file", match_type: "exact", file_path: "F:\\版本留档\\终端\\2026-11-30\\zlos-desk-client-v2.0.26113001780-win32-x64-setup.exe", download_name: "", target: "", strip_prefix: true, rewrite_prefix: "" },
+      { prefix: "/api", target: "http://127.0.0.1:3001", strip_prefix: false, rewrite_prefix: "/api", kind: "proxy", match_type: "prefix", file_path: "", download_name: "" },
+    ],
+    fallback: { mode: "passthrough", target: "https://192.168.1.20:8443" },
+    allow_invalid_upstream_cert: true, force_cors: false, tls_mode: "off", tls_cert: "", tls_key: "",
+    remark: "本地 mock 服务代理",
+  },
+];
+
+const PROXY_HISTORY = [
+  { proj_id: "frontend", port: 30003, ts: Date.now() - 63000, method: "GET", path: "/vmock/api/v1/users?id=1", status: 200, ms: 12, error: null, upstream: "http://127.0.0.1:8080", hit: "/vmock" },
+  { proj_id: "frontend", port: 30003, ts: Date.now() - 21000, method: "POST", path: "/api/login", status: 0, ms: 0, error: "connect ECONNREFUSED 127.0.0.1:3001", upstream: "", hit: "未命中" },
+];
+
 const SETTINGS = {
   theme: "light", log_font_size: 13, auto_start: false, notify: true,
   close_to_tray: true, default_term: "cmd",
@@ -87,6 +108,39 @@ export function installMock() {
           case "update_staged": return null;
           case "check_update": return { has_update: false, latest: "1.0.17", current: "1.0.18-dev", notes: "" };
           case "svc_start": case "svc_stop": case "svc_restart": return "mock 完成";
+          // 反向代理命令 mock（数据形状与 ProxyModal 的消费契约一致）
+          case "proxy_listeners": {
+            const ls = PROXY_LISTENERS.filter((l) => l.proj_id === args.proj).map(({ proj_id, ...l }) => l);
+            const hist = PROXY_HISTORY.filter((h) => h.proj_id === args.proj).map(({ proj_id, ...h }) => h);
+            return [ls, hist];
+          }
+          case "proxy_listener_save": {
+            const { proj, listener, origId } = args;
+            const idx = PROXY_LISTENERS.findIndex((l) => l.id === (origId || listener.id));
+            const row = { ...listener, proj_id: proj, id: origId || listener.id || `px-${Date.now()}`, running: false, error: null };
+            if (idx >= 0) PROXY_LISTENERS[idx] = { ...PROXY_LISTENERS[idx], ...row };
+            else PROXY_LISTENERS.push(row);
+            return null;
+          }
+          case "proxy_listener_toggle": {
+            const l = PROXY_LISTENERS.find((x) => x.proj_id === args.proj && x.id === args.id);
+            if (l) l.enabled = args.enabled;
+            return null;
+          }
+          case "proxy_listener_delete": {
+            const i = PROXY_LISTENERS.findIndex((x) => x.proj_id === args.proj && x.id === args.id);
+            if (i >= 0) PROXY_LISTENERS.splice(i, 1);
+            return null;
+          }
+          case "proxy_history_clear": {
+            const i = PROXY_HISTORY.findIndex((h) => h.proj_id === args.proj);
+            if (i >= 0) PROXY_HISTORY.splice(i, PROXY_HISTORY.length - i);
+            return null;
+          }
+          case "proxy_replay": return [200, 37];
+          case "proxy_test_connect": return [200, 88];
+          case "proxy_ca_info": return { path: "C:\\Users\\demo\\AppData\\Roaming\\servicepilot\\ca\\rootCA.pem" };
+          case "proxy_ca_open_dir": return null;
           // 终端最小 mock：让预览能打开终端标签页、验证面板布局（打包产物不经过此分支）
           case "term_create":
             return { id: 1, name: "", kind: "powershell", workdir: "F:\\idea\\works\\825\\gatt-v3", running: false, elevated: false };

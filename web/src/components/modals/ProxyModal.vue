@@ -89,23 +89,44 @@
           <div v-for="(r, i) in form.rules" :key="i" class="px-rule">
             <div class="px-rule-main px-form-grid">
               <label class="px-field">
-                <span class="px-label">匹配前缀</span>
+                <div class="px-route-head">
+                  <span class="px-label">匹配</span>
+                  <a-select :model-value="(r.kind === 'file' ? 'file' : 'proxy') + '-' + (r.match_type === 'exact' ? 'exact' : 'prefix')"
+                            size="mini" class="px-kind" @change="(v) => onRuleTypeChange(r, v)"
+                            title="转发 = 代理到上游服务；文件 = 返回本地文件下载；前缀 = 匹配该前缀下所有路径（最长优先）；精确 = 仅匹配该完整路径">
+                    <a-option value="proxy-prefix">转发 · 前缀</a-option>
+                    <a-option value="proxy-exact">转发 · 精确</a-option>
+                    <a-option value="file-exact">文件 · 精确</a-option>
+                  </a-select>
+                </div>
                 <RuleInput v-model="r.prefix" size="small" placeholder="/vmock" :candidates="pathCandidates" />
               </label>
-              <label class="px-field">
-                <span class="px-label">目标地址</span>
-                <RuleInput v-model="r.target" size="small" placeholder="https://localhost:8080" :candidates="targetCandidates" />
-              </label>
-              <div class="px-field">
-                <span class="px-label">路径处理 <em class="px-hint">改写优先于剥离</em></span>
-                <div class="px-path">
-                  <a-checkbox v-model="r.strip_prefix">剥离</a-checkbox>
-                  <a-input v-model="r.rewrite_prefix" size="small" placeholder="改写为 /api" />
+              <template v-if="r.kind !== 'file'">
+                <label class="px-field">
+                  <span class="px-label">目标地址</span>
+                  <RuleInput v-model="r.target" size="small" placeholder="https://localhost:8080" :candidates="targetCandidates" />
+                </label>
+                <div class="px-field">
+                  <span class="px-label">路径处理 <em class="px-hint">改写优先于剥离</em></span>
+                  <div class="px-path">
+                    <a-checkbox v-model="r.strip_prefix">剥离</a-checkbox>
+                    <a-input v-model="r.rewrite_prefix" size="small" placeholder="改写为 /api" />
+                  </div>
                 </div>
-              </div>
+              </template>
+              <template v-else>
+                <label class="px-field">
+                  <span class="px-label">本地文件</span>
+                  <a-input v-model="r.file_path" size="small" placeholder="F:\path\to\setup.exe" />
+                </label>
+                <label class="px-field">
+                  <span class="px-label">下载文件名 <em class="px-hint">空 = 原文件名</em></span>
+                  <a-input v-model="r.download_name" size="small" placeholder="setup.exe" />
+                </label>
+              </template>
             </div>
             <div class="px-rule-ops">
-              <a-button size="mini" title="测试该规则目标地址可达性" @click="pxTest(r.target)">测试</a-button>
+              <a-button v-if="r.kind !== 'file'" size="mini" title="测试该规则目标地址可达性" @click="pxTest(r.target)">测试</a-button>
               <a-button status="danger" size="mini" title="删除该规则" @click="delRule(i)">删除</a-button>
             </div>
           </div>
@@ -235,7 +256,13 @@ watch(
 );
 
 function ruleSummary(l) {
-  return l.rules.map((r) => `${r.prefix} → ${r.target}${r.rewrite_prefix ? ` (改写 ${r.rewrite_prefix})` : r.strip_prefix ? " (剥离)" : ""}`);
+  return l.rules.map((r) => {
+    if (r.kind === "file") {
+      const name = (r.download_name || "").trim() || String(r.file_path || "").split(/[\\/]/).pop() || "?";
+      return `${r.prefix} → 文件 ${name}`;
+    }
+    return `${r.prefix} → ${r.target}${r.rewrite_prefix ? ` (改写 ${r.rewrite_prefix})` : r.strip_prefix ? " (剥离)" : ""}`;
+  });
 }
 function fbText(l) {
   return l.fallback.mode === "passthrough" ? `直通 ${l.fallback.target}` : "返回 404";
@@ -286,11 +313,16 @@ function onTlsChange(v) {
   if (v === "auto") invoke("proxy_ca_info").then((info) => (caInfo.value = info));
 }
 function addRule() {
-  form.rules.push({ prefix: "", target: "", strip_prefix: true, rewrite_prefix: "" });
+  form.rules.push({ prefix: "", target: "", strip_prefix: true, rewrite_prefix: "", kind: "proxy", match_type: "prefix", file_path: "", download_name: "" });
+}
+function onRuleTypeChange(r, v) {
+  const [kind, matchType] = String(v).split("-");
+  r.kind = kind === "file" ? "file" : "proxy";
+  r.match_type = matchType === "exact" ? "exact" : "prefix";
 }
 function delRule(i) {
   form.rules.splice(i, 1);
-  if (!form.rules.length) form.rules.push({ prefix: "", target: "", strip_prefix: true, rewrite_prefix: "" });
+  if (!form.rules.length) addRule();
 }
 
 // ---------------- 列表动作 ----------------
@@ -346,8 +378,17 @@ async function save() {
     listen_host: form.host.trim() || "127.0.0.1",
     domain_hint: form.domain.trim(),
     rules: form.rules
-      .map((r) => ({ prefix: r.prefix.trim(), target: r.target.trim(), strip_prefix: !!r.strip_prefix, rewrite_prefix: r.rewrite_prefix.trim() }))
-      .filter((r) => r.prefix || r.target),
+      .map((r) => ({
+        prefix: r.prefix.trim(),
+        target: r.target.trim(),
+        strip_prefix: !!r.strip_prefix,
+        rewrite_prefix: r.rewrite_prefix.trim(),
+        kind: r.kind === "file" ? "file" : "proxy",
+        match_type: r.match_type === "exact" ? "exact" : "prefix",
+        file_path: r.file_path.trim(),
+        download_name: r.download_name.trim(),
+      }))
+      .filter((r) => r.prefix),
     fallback: { mode: form.fbMode, target: form.fbTarget.trim() },
     allow_invalid_upstream_cert: form.invalidCert,
     force_cors: form.forceCors,
