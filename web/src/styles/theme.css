@@ -1068,6 +1068,15 @@ body {
 .gitbash-state { font-size: var(--sp-text-sm); margin-top: 4px; }
 .gitbash-state.ok { color: var(--sp-run); } .gitbash-state.warn { color: var(--sp-wait); } .gitbash-state.err { color: var(--sp-halt); }
 .upd-actions { display: flex; gap: 6px; }
+/* 软件仓库入口：地址常显（可直接阅读/选中复制）+ 一键在浏览器打开 */
+.repo-row { align-items: flex-start; }
+.repo-row .arco-btn { flex: none; }
+.repo-url {
+  display: inline-block; max-width: 100%; margin-top: 6px;
+  padding: 3px 8px; border-radius: var(--sp-radius-sm);
+  background: var(--sp-bg-hover); color: var(--sp-ink-2);
+  font-size: var(--sp-text-sm); overflow-wrap: anywhere;
+}
 
 /* 工作空间状态 */
 .ws-status { font-size: var(--sp-text-sm); margin-top: 4px; color: var(--sp-ink-2); }
@@ -1308,6 +1317,9 @@ html[data-theme] .arco-btn.arco-btn-primary.arco-btn-disabled:not(.arco-btn-stat
   .px-sec-head { flex-wrap: wrap; }
   .px-sec-note { flex-basis: 100%; padding-left: 26px; }
   .px-list-hint { flex-basis: 100%; }
+  /* 设置→软件更新：仓库入口整行堆叠，按钮不被长地址挤出视口 */
+  .repo-row { flex-direction: column; align-items: stretch; }
+  .repo-row .arco-btn { align-self: flex-start; }
   /* 列表表格改双列标签卡，避免 7 列横向滚动 */
   .px-table-list { min-width: 0; display: block; }
   .px-table-list thead { display: none; }

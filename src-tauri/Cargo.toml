@@ -1,6 +1,6 @@
 [package]
 name = "servicepilot-tauri"
-version = "1.0.17"
+version = "1.0.18"
 edition = "2021"
 description = "servicepilot 图形化管理台（Tauri + WebView2）"
 authors = ["fengxue409"]
@@ -21,6 +21,11 @@ serde_json = "1"
 chrono = "0.4"
 portable-pty = "0.8"
 servicepilot = { path = ".." }
+
+[features]
+# 生产构建开关：直连 cargo build（不经 tauri CLI）时必须显式 --features custom-protocol，
+# 否则前端资源不内嵌、exe 回落加载 devUrl（localhost:5173 拒绝连接）；package.ps1 已带上
+custom-protocol = ["tauri/custom-protocol"]
 
 [profile.release]
 opt-level = 2

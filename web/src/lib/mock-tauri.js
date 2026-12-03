@@ -70,6 +70,8 @@ export function installMock() {
             return { ...SETTINGS, theme: localStorage.getItem("sp-theme") || SETTINGS.theme };
           case "set_settings": return { ...SETTINGS, ...args.new };
           case "app_version": return "1.0.18-dev";
+          case "repo_url": return "https://github.com/fengxue409/servicepilot";
+          case "open_repo_url": return null;
           case "read_log": {
             const off = args.offset ?? 0;
             const lines = SAMPLE_LINES.slice(off % SAMPLE_LINES.length, (off % SAMPLE_LINES.length) + 6);
@@ -97,7 +99,7 @@ export function installMock() {
             return "";
           // 启动/窗口控制命令：预览环境空操作即可
           case "window_ready": case "report_fatal_error": case "window_minimize":
-          case "window_toggle_maximize": case "window_start_resize": return null;
+          case "window_toggle_maximize": case "window_start_resize": case "window_close": return null;
           default: throw new Error(`mock 未实现命令: ${cmd}`);
         }
       },

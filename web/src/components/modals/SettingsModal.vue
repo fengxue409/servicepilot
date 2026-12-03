@@ -92,8 +92,32 @@
           </div>
           <div class="gitbash-state" :class="gbClass">{{ gbStatus }}</div>
         </div>
+        <div v-for="k in TERM_PATH_KINDS" :key="k" class="set-row col">
+          <div class="set-info">
+            <div class="set-name">{{ kindLabel(k) }} 路径</div>
+            <div class="set-desc">{{ kindDesc(k) }}</div>
+          </div>
+          <div class="gitbash-ops">
+            <a-input v-model="tp[k].input" size="small" spellcheck="false" style="flex: 1"
+                     :placeholder="kindPlaceholder(k)" @change="onTermPathChange(k)" />
+            <a-button size="mini" :loading="tp[k].detecting" @click="detectTermPath(k)"
+                      :title="`自动检测系统中的 ${kindLabel(k)} 可执行文件`">检测</a-button>
+            <a-button size="mini" @click="clearTermPath(k)" :title="`清除 ${kindLabel(k)} 手动配置，回到系统默认`">清除</a-button>
+          </div>
+          <div class="gitbash-state" :class="tp[k].cls">{{ tp[k].status }}</div>
+        </div>
 
         <div id="cat-update" class="set-cat">软件更新</div>
+        <div class="set-row repo-row">
+          <div class="set-info">
+            <div class="set-name">软件仓库</div>
+            <div class="set-desc">源码、问题反馈与版本发布记录</div>
+            <div v-if="repoUrl" class="repo-url mono">{{ repoUrl }}</div>
+          </div>
+          <a-button size="mini" type="primary" title="在系统默认浏览器中打开仓库页面" @click="openRepo">
+            打开仓库 ↗
+          </a-button>
+        </div>
         <div class="set-row">
           <div class="set-info">
             <div class="set-name">更新源</div>
@@ -128,7 +152,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import { invoke } from "../../lib/ipc.js";
 import { store, modals, toast, saveSettings, effectsMode, applyEffects } from "../../stores/store.js";
 
@@ -155,9 +179,134 @@ const gbClass = ref("");
 const detecting = ref(false);
 const checking = ref(false);
 
+// ---------------- 其他终端路径（cmd/powershell/sh；bash 由 Git Bash 配置管理，交互对齐 Git Bash） ----------------
+const TERM_PATH_KINDS = ["cmd", "powershell", "sh"];
+const kindLabel = (k) => ({ cmd: "CMD", powershell: "PowerShell", sh: "sh" }[k] || k);
+const kindPlaceholder = (k) => ({ cmd: "留空 = 系统默认 cmd", powershell: "留空 = 系统 PowerShell", sh: "留空 = PATH 上的 sh" }[k] || "留空 = 使用系统默认");
+const kindDesc = (k) =>
+  ({
+    cmd: "留空使用系统默认 cmd；可指定其他 cmd.exe 完整路径，手动填写优先于系统默认",
+    powershell: "留空使用系统 Windows PowerShell；可指定 pwsh.exe（PowerShell 7）等其他可执行文件",
+    sh: "留空使用 PATH 上的 sh；可指定 msys2 / msys 的 sh.exe 完整路径",
+  }[k] || "留空使用系统默认；手动填写优先，需为可执行文件完整路径");
+// 每类一行：输入框内容 + 状态行（样式/交互与 Git Bash 一致）
+const tp = reactive({});
+for (const k of TERM_PATH_KINDS) tp[k] = { input: "", status: "检测中…", cls: "", detecting: false };
+
+function syncTermPaths() {
+  for (const k of TERM_PATH_KINDS) {
+    tp[k].input = s.value.term_paths?.find((e) => e.kind === k)?.path || "";
+  }
+}
+
+// 把某类型的配置写回 term_paths 列表（空路径 = 移除该条），整体保存
+async function saveTermKind(kind, path) {
+  const list = [
+    ...(s.value.term_paths || []).filter((e) => e.kind !== kind),
+    ...(path ? [{ id: 0, kind, path }] : []),
+  ].map((e, i) => ({ id: i + 1, kind: e.kind, path: e.path }));
+  const ok = await saveSettings({ term_paths: list });
+  if (ok) syncTermPaths();
+  return ok;
+}
+
+function renderTermPathState(k, info) {
+  const t = tp[k];
+  t.cls = "";
+  if (!info) {
+    t.status = "无法读取状态";
+    t.cls = "err";
+    return;
+  }
+  if (info.error) {
+    t.status = info.error;
+    t.cls = "err";
+    return;
+  }
+  if (info.source === "manual" && info.path) {
+    t.status = `手动配置生效：${info.path}`;
+    t.cls = "ok";
+    return;
+  }
+  // 未配置：与 Git Bash 一致，自动检测并回显路径
+  if (info.detected) {
+    t.status = `自动检测：${info.detected}`;
+    t.cls = "ok";
+  } else {
+    t.status = `未检测到 ${kindLabel(k)}：新建终端时使用系统默认，可手动指定路径`;
+    t.cls = "warn";
+  }
+}
+
+async function refreshTermPathState(k) {
+  try {
+    renderTermPathState(k, await invoke("term_path_info", { kind: k }));
+  } catch (_) {
+    renderTermPathState(k, null);
+  }
+}
+
+async function detectTermPath(k) {
+  tp[k].detecting = true;
+  try {
+    const found = await invoke("term_path_detect", { kind: k });
+    if (found) {
+      tp[k].input = found;
+      toast(`已检测到 ${kindLabel(k)}：${found}（回车确认或直接点其他项保存）`, false);
+    } else {
+      toast(`未检测到 ${kindLabel(k)}，请手动指定可执行文件路径`, true);
+    }
+  } catch (e) {
+    toast("检测失败: " + e, true);
+  } finally {
+    tp[k].detecting = false;
+    await refreshTermPathState(k);
+  }
+}
+
+async function clearTermPath(k) {
+  tp[k].input = "";
+  const ok = await saveTermKind(k, "");
+  if (ok) toast(`${kindLabel(k)} 已清除手动配置，回到系统默认`, false);
+  await refreshTermPathState(k);
+}
+
+async function onTermPathChange(k) {
+  const raw = (tp[k].input || "").trim();
+  if (!raw) return clearTermPath(k);
+  // 先校验再落库：无效路径不入配置（与 Git Bash 行为一致）
+  try {
+    const norm = await invoke("term_path_validate", { path: raw });
+    tp[k].input = norm;
+    const ok = await saveTermKind(k, norm);
+    if (ok) toast(`${kindLabel(k)} 路径已保存`, false);
+  } catch (err) {
+    toast(`${kindLabel(k)} 路径无效: ${err}`, true);
+    tp[k].input = s.value.term_paths?.find((e) => e.kind === k)?.path || "";
+  }
+  await refreshTermPathState(k);
+}
+// 仓库地址取自后端（Cargo.toml 的 repository，单一来源），前端不重复硬编码
+const repoUrl = ref("");
+
 async function loadState() {
   gitBash.value = s.value.git_bash_path || "";
+  syncTermPaths();
+  try {
+    repoUrl.value = await invoke("repo_url");
+  } catch (_) {
+    repoUrl.value = "";
+  }
   await refreshGitBashState();
+  for (const k of TERM_PATH_KINDS) await refreshTermPathState(k);
+}
+
+async function openRepo() {
+  try {
+    await invoke("open_repo_url");
+  } catch (err) {
+    toast(`打开仓库页面失败：${err}`, true);
+  }
 }
 
 const updDesc = computed(() => {

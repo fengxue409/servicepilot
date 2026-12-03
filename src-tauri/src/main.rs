@@ -18,6 +18,7 @@ mod gitbash;
 mod settings;
 mod startup;
 mod term;
+mod termpath;
 mod updater;
 mod webview_watchdog;
 mod window_state;
@@ -1294,6 +1295,7 @@ fn set_settings(
     }
     s.log_font_size = settings::clamp_log_font_size(s.log_font_size);
     s.term_default_kind = settings::norm_term_kind(&s.term_default_kind);
+    s.term_paths = settings::norm_term_paths(&s.term_paths);
     s.update_source = updater::norm_source(&s.update_source);
     // Git Bash 手动路径：空白即清空（回到自动检测）。前端已先校验，此处只做归一，
     // 不因路径当前无效而拒绝保存（用户可能先存路径再装 Git）；真正错误在启动 Bash 会话时报出
@@ -1312,6 +1314,7 @@ fn set_settings(
     s.save(&state.data_dir)?;
     // 落盘成功后才让新路径生效，保存失败时内存态与磁盘保持一致
     gitbash::set_manual(&s.git_bash_path);
+    termpath::set_all(&s.term_paths);
     if let Some(w) = app.get_webview_window("main") {
         let t = if s.theme == "light" { tauri::Theme::Light } else { tauri::Theme::Dark };
         let _ = w.set_theme(Some(t));
@@ -1362,6 +1365,61 @@ fn term_git_bash_validate(path: String) -> Result<String, String> {
     gitbash::validate(&path).map(|p| p.to_string_lossy().to_string())
 }
 
+/// 校验其他终端（cmd/powershell/sh）的候选可执行路径（不落库）：Ok = 规范化后的路径，Err = 具体原因
+#[tauri::command]
+fn term_path_validate(path: String) -> Result<String, String> {
+    termpath::validate(&path).map(|p| p.to_string_lossy().to_string())
+}
+
+/// 其他终端路径的当前生效状态（设置界面按类型拉取，样式对齐 Git Bash）
+#[derive(serde::Serialize)]
+struct TermPathInfo {
+    kind: String,
+    /// settings 中配置的原始路径（空 = 未配置）
+    configured: String,
+    /// manual=配置生效时为规范化路径；default=未配置（启动时使用系统默认）
+    path: Option<String>,
+    /// manual | default
+    source: &'static str,
+    /// 未配置时的自动检测结果（仅供界面回显，与 Git Bash 的「自动检测：路径」对齐）
+    detected: Option<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn term_path_info(kind: String) -> TermPathInfo {
+    let kind = kind.trim().to_lowercase();
+    let configured = termpath::get(&kind).unwrap_or_default();
+    match termpath::configured(&kind) {
+        Ok(Some(p)) => TermPathInfo {
+            kind,
+            configured,
+            path: Some(p),
+            source: "manual",
+            detected: None,
+            error: None,
+        },
+        Ok(None) => {
+            let detected = termpath::detect(&kind).map(|p| p.to_string_lossy().to_string());
+            TermPathInfo {
+                kind,
+                configured,
+                path: None,
+                source: "default",
+                detected,
+                error: None,
+            }
+        }
+        Err(e) => TermPathInfo { kind, configured, path: None, source: "manual", detected: None, error: Some(e) },
+    }
+}
+
+/// 按类型自动检测系统终端可执行文件（不落库）：返回检测到的路径，未找到为 None
+#[tauri::command]
+fn term_path_detect(kind: String) -> Option<String> {
+    termpath::detect(kind.trim()).map(|p| p.to_string_lossy().to_string())
+}
+
 fn main() {
     // —— 合并入口分流：单文件同时承载 CLI 与 GUI ——
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1404,6 +1462,8 @@ fn main() {
     }
     // Git Bash 手动配置：启动即生效（空值表示自动检测）
     gitbash::set_manual(&cfg.git_bash_path);
+    // 其他终端路径配置：启动即生效
+    termpath::set_all(&cfg.term_paths);
     let mut manager = Manager::new();
     for a in manager.reattach(&data_dir) {
         eprintln!("[ServicePilot] {}", a);
@@ -1595,9 +1655,12 @@ fn main() {
             window_ready,
             report_fatal_error,
             window_minimize,
+            window_close,
             window_toggle_maximize,
             window_start_resize,
             app_version,
+            repo_url,
+            open_repo_url,
             check_update,
             prepare_update,
             apply_update,
@@ -1621,6 +1684,9 @@ fn main() {
             term_git_bash_info,
             term_git_bash_detect,
             term_git_bash_validate,
+            term_path_info,
+            term_path_detect,
+            term_path_validate,
             proxy_listeners,
             proxy_listener_save,
             proxy_listener_delete,
@@ -1710,6 +1776,14 @@ fn window_minimize(window: tauri::Window) {
     let _ = window.minimize();
 }
 
+/// 自绘标题栏关闭按钮专用：走 Tauri close() 触发 CloseRequested（保留 close_to_tray 托盘行为）。
+/// 不能用前端 DOM window.close()——wry 对 WebView2 的 WindowCloseRequested 直接 DestroyWindow，
+/// 绕过 CloseRequested 且事件循环不退出，导致窗口销毁后进程残留（「关闭后无法退出」）
+#[tauri::command]
+fn window_close(window: tauri::Window) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn window_toggle_maximize(window: tauri::Window) {
     if window.is_maximized().unwrap_or(false) {
@@ -1741,6 +1815,27 @@ fn window_start_resize(window: tauri::Window, edge: String) {
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// 软件仓库地址（单一来源：Cargo.toml 的 repository 字段，改那里一处即可同步设置页入口）
+#[tauri::command]
+fn repo_url() -> String {
+    env!("CARGO_PKG_REPOSITORY").to_string()
+}
+
+/// 用系统默认浏览器打开软件仓库页面。
+/// Windows 用 explorer.exe（与 proxy_ca_open_dir 打开目录一致）：无控制台黑框，
+/// URL 走 argv 传递不经 cmd 元字符解析；其它平台给开发/测试环境兜底。
+#[tauri::command]
+fn open_repo_url() -> Result<(), String> {
+    let url = env!("CARGO_PKG_REPOSITORY");
+    #[cfg(windows)]
+    let opened = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let opened = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let opened = std::process::Command::new("xdg-open").arg(url).spawn();
+    opened.map(|_| ()).map_err(|e| format!("打开仓库页面失败: {e}"))
 }
 
 /// 检查更新：GitHub Releases 最新版本与当前比较（项目已开源免 Token；

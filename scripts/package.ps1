@@ -63,8 +63,10 @@ if (-not $SkipBuild) {
     finally { Pop-Location }
     if (-not (Test-Path (Join-Path $webDir 'dist\index.html'))) { throw '前端构建产物缺失: web/dist/index.html' }
 
-    Write-Host '[2/3] 编译合并版单文件 (release)...' -ForegroundColor Gray
-    & cargo build --release --manifest-path (Join-Path $root 'src-tauri\Cargo.toml')
+    Write-Host '[2/3] 编译合并版单文件 (release, custom-protocol)...' -ForegroundColor Gray
+    # 必须启用 custom-protocol（tauri CLI 会自动加，直连 cargo 不会）：
+    # 缺它时前端资源不内嵌，exe 启动加载 devUrl → 「localhost 拒绝连接」
+    & cargo build --release --features custom-protocol --manifest-path (Join-Path $root 'src-tauri\Cargo.toml')
     if ($LASTEXITCODE -ne 0) { throw "合并版编译失败（exit $LASTEXITCODE）" }
 }
 else {

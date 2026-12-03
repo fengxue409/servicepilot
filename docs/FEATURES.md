@@ -1,4 +1,4 @@
-# ServicePilot 功能总结（v1.0.17）
+# ServicePilot 功能总结（v1.0.18）
 
 > ServicePilot 是一款轻量级多项目/多服务进程管理器，定位为「dev 版 mini-pm2」：
 > 把每个项目的启动服务（命令、工作目录、环境变量、端口、依赖）登记进来，
@@ -111,6 +111,22 @@
 - 全部 IO/解析错误以提示行返回，不 panic。
 
 ## 九、版本历史
+
+### v1.0.18（2026-12-03）
+
+终端路径配置与打包/关窗修复，共 4 项：
+
+1. **其他终端路径配置**（`termpath.rs`）：设置-终端新增 CMD / PowerShell / sh 可执行文件路径，
+   与 Git Bash 行同款交互（输入 + 检测 + 清除 + 状态行），持久化到 `settings.json` 的
+   `term_paths`，新建终端/提权执行时优先使用；无效路径在校验时与启动时均明确报错，
+   Git Bash 配置（`git_bash_path`）行为完全不变；
+2. **修复：点击关闭按钮无法退出**：前端自绘标题栏改走 `window_close` 命令触发 Tauri
+   `CloseRequested`——原 DOM `window.close()` 被 wry 直接 `DestroyWindow` 绕过关闭流程，
+   导致窗口销毁后进程残留；
+3. **修复：打包版启动「localhost 拒绝连接」**：`package.ps1` 直连 `cargo build` 补上
+   `custom-protocol` feature（`Cargo.toml` 新增 `[features]`），前端资源正确内嵌进 exe；
+4. **打包流程固化**：`scripts/package.ps1` 输出目录 `build\<版本号>\`，`data/` 便携配置
+   不参与打包、不被覆盖。
 
 ### v1.0.12 ~ v1.0.17（2026-12-01 发版，区间内多次测试打包，此条为合并记录）
 

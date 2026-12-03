@@ -153,8 +153,9 @@ function winMax() {
   invoke("window_toggle_maximize").catch(() => {});
 }
 function winClose() {
-  // window.close() 会走 Tauri CloseRequested，保留 close_to_tray 既有行为
-  if (window.__TAURI__ && !window.__SP_MOCK__) window.close();
+  // 必须走后端 window_close 触发 CloseRequested（保留 close_to_tray 托盘行为）；
+  // DOM window.close() 在 WebView2 下会被 wry 直接 DestroyWindow，绕过关闭流程导致进程残留
+  if (window.__TAURI__ && !window.__SP_MOCK__) invoke("window_close").catch(() => window.close());
 }
 function winResize(edge) {
   invoke("window_start_resize", { edge }).catch(() => {});

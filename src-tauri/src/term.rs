@@ -23,6 +23,7 @@ use servicepilot::manager::jobctl;
 use servicepilot::util::decode_smart;
 
 use crate::gitbash;
+use crate::termpath;
 
 /// 每会话历史行上限（超出丢弃最旧；seq 不回退，前端按 seq 去重）
 const LINE_CAP: usize = 1000;
@@ -366,6 +367,9 @@ impl TermHub {
         // Bash 会话：创建时就校验 Git Bash 配置，避免每条命令执行时才失败
         if kind == Kind::Bash {
             bash_program()?;
+        } else {
+            // 其他终端：配置了自定义可执行路径时创建即校验（无效路径明确报错）
+            termpath::configured(kind.as_str())?;
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -1330,14 +1334,23 @@ fn run_elevated(
     #[cfg(windows)]
     let (pid, hproc) = {
         let program = match kind {
-            Kind::Cmd => "cmd.exe".to_string(),
-            Kind::PowerShell => "powershell.exe".to_string(),
+            Kind::Cmd => "cmd".to_string(),
+            Kind::PowerShell => "powershell".to_string(),
             // Bash 用 Git Bash 定位结果（提权进程继承 SP 环境，PATH 上未必有 bash）
             Kind::Bash => match bash_program() {
                 Ok((p, _)) => p,
                 Err(e) => return Err(fail(e, &script)),
             },
-            Kind::Sh => "sh.exe".to_string(),
+            Kind::Sh => "sh".to_string(),
+        };
+        let program = match kind {
+            Kind::Bash => program,
+            // 其他终端：配置了自定义可执行文件则优先使用，无效路径明确报错
+            _ => match termpath::configured(kind.as_str()) {
+                Ok(Some(p)) => p,
+                Ok(None) => format!("{program}.exe"),
+                Err(e) => return Err(fail(e, &script)),
+            },
         };
         let params = match kind {
             Kind::Cmd => format!("/C \"{}\"", script.display()),
@@ -1604,7 +1617,8 @@ fn spawn_shell_pty(
         let (p, prefix) = bash_program()?;
         (p, prefix)
     } else {
-        (program.to_string(), None)
+        // 配置了自定义可执行文件（如 pwsh、msys2 sh）则优先使用；未配置用 wrap 的默认程序名
+        (termpath::configured(kind.as_str())?.unwrap_or_else(|| program.to_string()), None)
     };
     let mut c = CommandBuilder::new(program);
     // cmd /C：整串命令作为单参数传递；参数含空格时 portable-pty 自动整体加引号，

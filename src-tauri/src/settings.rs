@@ -25,6 +25,19 @@ pub struct Settings {
     pub term_default_kind: String,
     /// Git Bash 可执行文件路径（bash.exe）；空 = 自动检测，手动填写优先于自动检测
     pub git_bash_path: String,
+    /// 其他终端（cmd/powershell/sh）的可执行文件路径配置；bash 由 git_bash_path 专门管理
+    pub term_paths: Vec<TermPathEntry>,
+}
+
+/// 其他终端（cmd/powershell/sh）的自定义可执行文件路径；每类最多一条
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TermPathEntry {
+    /// 展示/编辑用序号（保存时由后端重排，前端仅作列表 key）
+    pub id: u64,
+    /// cmd | powershell | sh（bash 不在列：其路径由 git_bash_path 专门管理，保持旧行为）
+    pub kind: String,
+    /// 可执行文件绝对路径（如 pwsh.exe、msys2 的 sh.exe）
+    pub path: String,
 }
 
 /// 日志字号合法范围（px）
@@ -34,6 +47,9 @@ pub const LOG_FONT_DEFAULT: u32 = 13;
 
 /// 默认终端类型（设置项 term_default_kind 的合法取值）
 pub const TERM_KINDS: [&str; 4] = ["cmd", "powershell", "bash", "sh"];
+
+/// term_paths 支持的终端类型（bash 不在列：由 git_bash_path 专门管理，保持旧行为兼容）
+pub const TERM_PATH_KINDS: [&str; 3] = ["cmd", "powershell", "sh"];
 
 /// 按操作系统取默认终端：Windows → cmd，其余 → sh（无设置时也成立）
 pub fn term_kind_default() -> &'static str {
@@ -52,6 +68,24 @@ pub fn norm_term_kind(v: &str) -> String {
     } else {
         term_kind_default().into()
     }
+}
+
+/// 归一 term_paths：去引号/空白路径，剔除空路径与非法类型，每类只留一条（先到先得），id 重排。
+/// 路径当前无效不剔除（用户可能先存路径再装终端），真正错误在启动会话时报出
+pub fn norm_term_paths(v: &[TermPathEntry]) -> Vec<TermPathEntry> {
+    let mut out: Vec<TermPathEntry> = Vec::new();
+    for e in v {
+        let kind = e.kind.trim().to_lowercase();
+        let path = e.path.trim().trim_matches('"').trim().to_string();
+        if !TERM_PATH_KINDS.contains(&kind.as_str()) || path.is_empty() {
+            continue;
+        }
+        if out.iter().any(|x| x.kind == kind) {
+            continue;
+        }
+        out.push(TermPathEntry { id: (out.len() + 1) as u64, kind, path });
+    }
+    out
 }
 
 /// 越界值收敛到合法范围（非法/缺失一律回默认，避免脏数据进 settings.json）
@@ -74,6 +108,7 @@ impl Default for Settings {
             update_source: "auto".into(),
             term_default_kind: term_kind_default().into(),
             git_bash_path: String::new(),
+            term_paths: Vec::new(),
         }
     }
 }
@@ -192,6 +227,33 @@ mod tests {
     }
 
     #[test]
+    fn term_paths_normalized() {
+        // 空路径 / 非法类型剔除；重复类型先到先得；id 重排；路径去引号去空白
+        let got = norm_term_paths(&[
+            TermPathEntry { id: 1, kind: "powershell".into(), path: " C:\\pwsh\\pwsh.exe ".into() },
+            TermPathEntry { id: 2, kind: "cmd".into(), path: "".into() },
+            TermPathEntry { id: 3, kind: "bash".into(), path: "C:\\bash.exe".into() },
+            TermPathEntry { id: 4, kind: "sh".into(), path: "\"C:\\sh.exe\"".into() },
+            TermPathEntry { id: 5, kind: "powershell".into(), path: "C:\\other.exe".into() },
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                TermPathEntry { id: 1, kind: "powershell".into(), path: "C:\\pwsh\\pwsh.exe".into() },
+                TermPathEntry { id: 2, kind: "sh".into(), path: "C:\\sh.exe".into() },
+            ],
+            "bash 剔除（由 git_bash_path 管理）/空路径剔除/重复类型先到先得"
+        );
+        // 路径当前无效（文件不存在）不剔除：允许先存后装
+        let got2 = norm_term_paths(&[TermPathEntry {
+            id: 1,
+            kind: "cmd".into(),
+            path: r"C:\__sp_no_such__\cmd.exe".into(),
+        }]);
+        assert_eq!(got2.len(), 1);
+    }
+
+    #[test]
     fn roundtrip_and_missing_fields() {
         let dir = std::env::temp_dir().join(format!("sp-set-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -205,6 +267,7 @@ mod tests {
         assert_eq!(s2.theme, "light");
         assert!(s2.close_to_tray, "缺失字段必须补默认值");
         assert_eq!(s2.git_bash_path, "", "旧配置无 git_bash_path 时应补空（自动检测）");
+        assert!(s2.term_paths.is_empty(), "旧配置无 term_paths 时应补空列表");
         // 损坏文件回退默认
         std::fs::write(Settings::path(&dir), "{oops").unwrap();
         let (s3, w) = Settings::load(&dir);
