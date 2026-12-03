@@ -11,12 +11,16 @@
         <a-input v-model="form.remark" placeholder="可选" />
       </a-form-item>
       <a-form-item label="工作空间（本地工作目录，用于版本历史/待提交变更）">
-        <div style="display: flex; gap: 6px">
+        <div class="ws-box">
           <a-input v-model="form.workdir" placeholder="如 D:/apps/demo" @change="onWorkdirChange" />
-          <a-button v-if="m.editing" size="small" @click="bindWs">绑定</a-button>
-          <a-button v-if="m.editing" size="small" @click="unbindWs">解除</a-button>
+          <div class="ws-row">
+            <div class="ws-status" :class="wsClass">{{ wsStatus }}</div>
+            <span v-if="m.editing" class="ws-ops">
+              <a-button size="mini" @click="bindWs">绑定</a-button>
+              <a-button size="mini" @click="unbindWs">解除</a-button>
+            </span>
+          </div>
         </div>
-        <div class="ws-status" :class="wsClass">{{ wsStatus }}</div>
       </a-form-item>
     </a-form>
     <template #footer>
