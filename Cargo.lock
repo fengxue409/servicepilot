@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "servicepilot"
-version = "1.0.18"
+version = "1.0.19"
 dependencies = [
  "chrono",
  "eframe",
