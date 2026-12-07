@@ -532,8 +532,13 @@ fn prepare_inner(stage: &Path, cur_ver: &str, pref: &str) -> Result<String, Stri
     dargs.push("-o".into());
     dargs.push(zip_p.clone());
     dargs.push(rel.download_url.clone());
+    // stdin/stdout 必须显式置 null：本程序是 GUI 子系统进程（无控制台标准句柄），
+    // 留空走「继承父句柄」时，实例若由自重启/计划任务/远程控制等途径拉起，
+    // GetStdHandle 会拿到陈旧句柄，CreateProcess 直接报「句柄无效 (os error 6)」
     let mut child = Command::new("curl")
         .args(&dargs)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .creation_flags_hide()
         .stderr(std::process::Stdio::piped()) // 失败时带上 curl 的错误说明（脱敏）
         .spawn()

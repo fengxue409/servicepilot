@@ -1965,7 +1965,12 @@ fn repo_url() -> String {
 fn open_repo_url() -> Result<(), String> {
     let url = env!("CARGO_PKG_REPOSITORY");
     #[cfg(windows)]
-    let opened = std::process::Command::new("explorer").arg(url).spawn();
+    let opened = std::process::Command::new("explorer")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     #[cfg(target_os = "macos")]
     let opened = std::process::Command::new("open").arg(url).spawn();
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -2003,7 +2008,14 @@ async fn prepare_update(state: tauri::State<'_, AppState>) -> Result<String, Str
 fn apply_update(app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<(), String> {
     updater::apply(&state.data_dir.join("update"))?;
     if let Ok(cur) = std::env::current_exe() {
-        let _ = std::process::Command::new(&cur).env("SP_UPDATE_RELAUNCH", "1").spawn();
+        // stdio 显式置 null：GUI 子系统进程自身标准句柄可能为陈旧值，
+        // 不显式置空会让新实例继承失效句柄，后续 curl 外调报「句柄无效 (os error 6)」
+        let _ = std::process::Command::new(&cur)
+            .env("SP_UPDATE_RELAUNCH", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
     app.exit(0);
     Ok(())
@@ -2192,7 +2204,12 @@ fn proxy_ca_info(state: tauri::State<AppState>) -> CaInfoDto {
 fn proxy_ca_open_dir(state: tauri::State<AppState>) {
     let dir = state.data_dir.join("proxy-ca");
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    let _ = std::process::Command::new("explorer")
+        .arg(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// 请求重放：向监听端口按原路径重发 GET（重新走匹配规则，结果计入历史）
