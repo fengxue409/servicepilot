@@ -592,13 +592,50 @@ export async function upgradeNow() {
 
 // ---------------- WebView2 看门狗心跳 ----------------
 export function setupWebViewWatchdog() {
-  setInterval(() => {
-    if (document.visibilityState === "visible") invoke("ui_heartbeat").catch(() => {});
-  }, 3000);
+  // 心跳顺带上报视口与关键布局探针：主进程据此校验 WebView2 边界是否跟上了窗口，
+  // 并把布局数据落盘（webview-size.log），用于区分「布局坏了」还是「像素陈旧」。
+  // 探针取 .term-card 的实际 rect（终端卡片是全页最关键的最大块）。
+  const beat = () => {
+    if (document.visibilityState !== "visible") return;
+    let cb = 0, cr = 0, ob = 0, oh = 0, it = 0;
+    const card = document.querySelector(".term-card");
+    if (card) {
+      const r = card.getBoundingClientRect();
+      cb = Math.round(r.bottom);
+      cr = Math.round(r.right);
+      // 输出区与输入行探针：区分「输出区没拉伸」（布局坏）与「卡片满高但
+      // 屏幕是旧帧」（合成器顽疾）——旧帧的输出区底边/输入行位置必然对不上
+      const out = card.querySelector(".term-out");
+      if (out) {
+        const or = out.getBoundingClientRect();
+        ob = Math.round(or.bottom);
+        oh = Math.round(or.height);
+      }
+      const line = card.querySelector(".term-input-line");
+      if (line) it = Math.round(line.getBoundingClientRect().top);
+    }
+    invoke("ui_heartbeat", {
+      w: window.innerWidth,
+      h: window.innerHeight,
+      cb,
+      cr,
+      ob,
+      oh,
+      it,
+    }).catch(() => {});
+  };
+  setInterval(beat, 3000);
+  // 尺寸变化后 350ms（拖拽结束/最大最小化完成）立即校验一次，不等下一个心跳周期
+  let resizeTimer = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(beat, 350);
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       refresh();
       pollLog();
+      beat();
     }
   });
 }
