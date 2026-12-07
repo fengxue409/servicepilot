@@ -5,14 +5,16 @@
 //! - v1（旧）：{ x, y, w, h, maximized: bool } —— 读取时 maximized 推导为 mode，
 //!   新写入不再输出该字段（旧字段在解析时被忽略/吸收，损坏即整体回退默认）。
 //!
-//! 恢复策略（逐级回退）：
-//! 1. 最大化/全屏模式先挪回「保存时所在的那块屏」再执行（OS 按窗口当前所在屏
-//!    收敛，不先挪屏会落到主屏而非上次的副屏）；屏不可用则按可见性挪回原位，
-//!    仍不可行则由 OS 按当前屏收敛；
-//! 2. 普通模式优先还原到「保存时所在的那块屏幕」（先按设备名匹配，再按几何匹配），
+//! 恢复策略（逐级回退，分两阶段执行）：
+//! 1. 隐藏期间（restore）：只挪回「保存时所在的那块屏」（位置不影响栅格），
+//!    尺寸/模式变化记入 PENDING，等窗口可见后应用——隐藏期间改尺寸会让
+//!    WebView2 合成器停在前尺寸的最后一帧，show 后一直呈现旧帧；
+//! 2. 可见后（apply_pending，由 startup::reveal 调用）：最大化/全屏/尺寸还原，
+//!    可见 resize 与用户手动操作同路径，合成器逐帧跟随；
+//! 3. 普通模式优先还原到「保存时所在的那块屏幕」（先按设备名匹配，再按几何匹配），
 //!    尺寸按目标屏收敛（分辨率变小不致越界）；
-//! 3. 目标屏不可用 → 退而校验矩形与任一当前显示器的可见交区（≥ MIN_VISIBLE）；
-//! 4. 仍不可见 / 数据损坏 / 尺寸异常 → 回退默认窗口配置（tauri.conf.json：1220x800 居中）。
+//! 4. 目标屏不可用 → 退而校验矩形与任一当前显示器的可见交区（≥ MIN_VISIBLE）；
+//! 5. 仍不可见 / 数据损坏 / 尺寸异常 → 回退默认窗口配置（tauri.conf.json：1220x800 居中）。
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -183,8 +185,27 @@ pub fn capture(window: &tauri::WebviewWindow) -> Option<WindowState> {
     })
 }
 
-/// 启动时恢复：最大化/全屏直接还原；普通模式优先回原屏（尺寸按目标屏收敛），
-/// 目标屏不可用退回可见性校验，再不行回退默认配置（居中）
+/// 启动时恢复的「待可见应用项」。
+///
+/// 为什么存在：窗口以 visible:false 创建（默认 1220x800），隐藏期间对窗口
+/// 执行 maximize()/set_size() 虽然会让 WebView2 子窗口与 DOM 按新尺寸布局，
+/// 但合成器在宿主窗口隐藏期间不提交帧——show 之后持续呈现「旧尺寸最后一帧」，
+/// 表现为 DOM 探针全部正确、屏幕下半截停在旧帧（用户机器 2026-12-07 实测，
+/// 隐藏期间的 resync/set_bounds 全都救不回来）。
+/// 因此恢复流程拆成两段：隐藏期间只做无害的挪屏（位置不影响栅格），
+/// 真正的尺寸/模式变化延迟到窗口可见后由 startup::reveal 调 apply_pending 执行——
+/// 可见状态下的 resize/maximize 与用户手动操作同路径，合成器逐帧跟随。
+#[derive(Clone, Copy, Debug)]
+pub enum PendingRestore {
+    Fullscreen,
+    Maximized,
+    Normal { x: i32, y: i32, w: u32, h: u32 },
+}
+
+static PENDING: std::sync::Mutex<Option<PendingRestore>> = std::sync::Mutex::new(None);
+
+/// 启动时恢复（第一阶段，窗口仍隐藏）：只挪屏 + 记录待应用项，不改尺寸/模式。
+/// 窗口可见后由 `apply_pending` 完成第二阶段。
 pub fn restore(window: &tauri::WebviewWindow, data_dir: &Path) {
     let Some(st) = load(data_dir) else {
         // 数据缺失/损坏/尺寸异常 → 默认窗口配置（tauri.conf.json 的居中布局）
@@ -196,30 +217,57 @@ pub fn restore(window: &tauri::WebviewWindow, data_dir: &Path) {
             // 先挪回保存时的屏幕再全屏：启动时窗口在主屏居中，OS 按「窗口当前
             // 所在屏」执行全屏/最大化，不先挪屏就会落到主屏而非上次的副屏
             move_to_saved_monitor(window, &st);
-            let _ = window.set_fullscreen(true);
+            set_pending(Some(PendingRestore::Fullscreen));
         }
         WindowMode::Maximized => {
             move_to_saved_monitor(window, &st);
-            let _ = window.maximize();
+            set_pending(Some(PendingRestore::Maximized));
         }
         WindowMode::Normal => {
             let monitors = snapshot_monitors(window);
             // 首选：保存时所在的那块屏仍在，位置原样还原，尺寸按屏收敛
             if let Some(sig) = st.monitor.as_ref().and_then(|m| find_saved_monitor(m, &monitors)) {
-                let w = st.w.min(sig.3);
-                let h = st.h.min(sig.4);
-                let _ = window.set_position(tauri::PhysicalPosition::new(st.x, st.y));
-                let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+                set_pending(Some(PendingRestore::Normal {
+                    x: st.x,
+                    y: st.y,
+                    w: st.w.min(sig.3),
+                    h: st.h.min(sig.4),
+                }));
                 return;
             }
             // 次选：目标屏没了，但矩形与现存的某块屏仍有足够大的可见交区
             if visible_on_any_monitor(st.x, st.y, st.w, st.h, &monitors) {
-                let _ = window.set_position(tauri::PhysicalPosition::new(st.x, st.y));
-                let _ = window.set_size(tauri::PhysicalSize::new(st.w, st.h));
+                set_pending(Some(PendingRestore::Normal { x: st.x, y: st.y, w: st.w, h: st.h }));
                 return;
             }
             // 兜底：默认窗口配置（居中）
             let _ = window.center();
+        }
+    }
+}
+
+fn set_pending(p: Option<PendingRestore>) {
+    if let Ok(mut g) = PENDING.lock() {
+        *g = p;
+    }
+}
+
+/// 恢复第二阶段：窗口可见后应用待恢复项。可见状态下的 resize/maximize 是
+/// WebView2 合成器逐帧跟随的标准路径（与用户交互同路径），不会停留旧帧。
+/// 由 startup::reveal 在 show 之后调用；无待应用项时为空操作。
+pub fn apply_pending(window: &tauri::WebviewWindow) {
+    let pending = PENDING.lock().ok().and_then(|mut g| g.take());
+    let Some(p) = pending else { return };
+    match p {
+        PendingRestore::Fullscreen => {
+            let _ = window.set_fullscreen(true);
+        }
+        PendingRestore::Maximized => {
+            let _ = window.maximize();
+        }
+        PendingRestore::Normal { x, y, w, h } => {
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+            let _ = window.set_size(tauri::PhysicalSize::new(w, h));
         }
     }
 }

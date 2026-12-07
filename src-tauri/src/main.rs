@@ -1421,6 +1421,32 @@ fn term_path_detect(kind: String) -> Option<String> {
 }
 
 fn main() {
+    // —— WebView2 合成环境净化（仅本进程，不改用户系统设置） ——
+    // 2026-12-07 真机定位：用户机器全局设置了
+    //   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-gpu-compositing
+    // （Webview2 加载器按进程环境读取并追加给每个 WebView2 应用），强制所有
+    // WebView2 走软件合成器。该机器同时装有向日葵/ToDesk 虚拟显示器驱动并
+    // 频繁经历远程连接的显示拓扑切换/锁屏解锁，软件合成器在显示过渡后持续
+    // 呈现按旧视口排版的帧（DOM 正确、屏幕下半截停在旧布局），且窗口级/
+    // webview 级自愈全部无效——因为整条呈现管线都是软件路径。
+    // 恢复默认 GPU 合成（Intel Iris Xe 足够），这是全部主流 Tauri 应用的路径。
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_some() {
+        // edition 2021 下 remove_var 是安全 API；2024 edition 将改为 unsafe，
+        // 届时在此补 unsafe 块即可
+        std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        // GUI 子系统 eprintln 不可见，落盘便于现场验证修复是否生效
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
+            .open(servicepilot::util::data_dir().join("webview-size.log"))
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "{} env WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS removed -> GPU compositing restored",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+            );
+        }
+    }
+
     // —— 合并入口分流：单文件同时承载 CLI 与 GUI ——
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
@@ -1594,9 +1620,38 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 尺寸变化（含最大化/还原）：WebView2 合成器在尺寸切换时可能保留旧瓦片
+            // （实测：DOM 尺寸正确但屏幕卡旧帧，只有拖一下窗口才恢复）。在尺寸稳定
+            // 400ms 后对 webview 做一次隐藏/显示——controller.SetIsVisible(false→true)
+            // 会让 WebView2 丢弃合成树并全量重光栅，是比改边界更强的兜底自愈。
+            if let tauri::WindowEvent::Resized(_) = event {
+                if window.label() != "main" {
+                    return;
+                }
+                use std::time::Duration as SDur;
+                let app = window.app_handle().clone();
+                // 拖拽缩放会连续触发：记录事发尺寸，只有 400ms 后尺寸未再变（拖拽已停）
+                // 的那次才执行 hide/show，避免拖拽过程中反复重建合成树。
+                let settled = window.inner_size().unwrap_or_default();
+                std::thread::spawn(move || {
+                    std::thread::sleep(SDur::from_millis(400));
+                    if app.get_webview_window("main").and_then(|w| w.inner_size().ok()) != Some(settled) {
+                        return;
+                    }
+                    // 注意用 get_webview（webview 级可见性 → controller.SetIsVisible），
+                    // 而不是 get_webview_window().hide()（那是整个窗口隐藏，会闪任务栏）。
+                    // hide/show 之间必须隔出真实时间：背靠背调用会在同一合成周期内
+                    // 合并成「净变化为零」，丢弃合成树重建根本不会发生（与 set_bounds
+                    // 背靠背被合并是同一类问题，2026-12-07 实测复现）。
+                    if let Some(wv) = app.get_webview("main") {
+                        let _ = wv.hide();
+                        std::thread::sleep(SDur::from_millis(80));
+                        let _ = wv.show();
+                    }
+                });
+            }
             // 关闭窗口 → 最小化到托盘（可在设置中关闭此行为）
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {                if window.label() == "main" {
                     let to_tray = window
                         .app_handle()
                         .state::<AppState>()
@@ -1747,8 +1802,113 @@ fn show_main(app: &tauri::AppHandle) {
 
 /// 前端存活心跳：页面可见时由 app.js 定时调用；看门狗据此判定渲染进程是否挂死
 #[tauri::command]
-fn ui_heartbeat(state: tauri::State<AppState>) {
+fn ui_heartbeat(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    w: Option<f64>,
+    h: Option<f64>,
+    cb: Option<f64>,
+    cr: Option<f64>,
+    ob: Option<f64>,
+    oh: Option<f64>,
+    it: Option<f64>,
+) {
     state.ui_alive.beat();
+    // 顺带上报的视口尺寸：与窗口客户区对不上就说明 WebView2 边界陈旧（见
+    // startup::resync_webview 的注释），这里做一次带节流的自愈。
+    if let (Some(jw), Some(jh)) = (w, h) {
+        if let Some(wv) = app.get_webview_window("main") {
+            verify_webview_size(&wv, jw, jh, cb, cr, ob, oh, it, &state.data_dir);
+        }
+    }
+}
+
+/// WebView2 视口（前端 innerWidth/Height，CSS px）与窗口客户区（物理 px）比对。
+/// 一致（≤8px 容差，覆盖小数 DPI 取整）时零干预；不一致才强制对齐一次。
+/// cb/cr 为前端 .term-card 的 bottom/right（CSS px）：随心跳落盘，用于在用户机器上
+/// 区分「布局坏了」（rect 偏小）与「像素陈旧」（rect 正确但屏幕是旧帧）。
+fn verify_webview_size(
+    wv: &tauri::WebviewWindow,
+    js_w: f64,
+    js_h: f64,
+    cb: Option<f64>,
+    cr: Option<f64>,
+    ob: Option<f64>,
+    oh: Option<f64>,
+    it: Option<f64>,
+    data_dir: &std::path::Path,
+) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST_FIX: Mutex<Option<Instant>> = Mutex::new(None);
+    static FIRST_OK: Mutex<bool> = Mutex::new(true);
+    static LAST_PROBE: Mutex<String> = Mutex::new(String::new());
+
+    let Ok(sz) = wv.inner_size() else { return };
+    if sz.width == 0 || sz.height == 0 {
+        return;
+    }
+    let sf = wv.scale_factor().unwrap_or(1.0);
+    let dw = (js_w * sf - sz.width as f64).abs();
+    let dh = (js_h * sf - sz.height as f64).abs();
+    if dw <= 8.0 && dh <= 8.0 {
+        // 已一致：清掉节流标记，下次真出问题能立即纠正
+        if let Ok(mut last) = LAST_FIX.lock() {
+            *last = None;
+        }
+        // 布局探针：仅在卡片 rect 变化时记录（正常时只在首拍落一行，零噪音）。
+        // ob/oh = .term-out 底边/高度，it = 输入行顶边：输出区没拉伸（布局坏）
+        // 时 oh 偏小、it 贴着内容；合成器旧帧时 DOM 三者全部正常而屏幕不对。
+        if let (Some(cbv), Some(crv)) = (cb, cr) {
+            let probe = format!(
+                "card bottom={cbv} right={crv} out bottom={ob:?} h={oh:?} input top={it:?}"
+            );
+            let changed = LAST_PROBE.lock().map(|mut p| {
+                let diff = *p != probe;
+                *p = probe.clone();
+                diff
+            }).unwrap_or(false);
+            let first = FIRST_OK.lock().map(|mut f| std::mem::replace(&mut *f, false)).unwrap_or(false);
+            if first || changed {
+                note_size(
+                    data_dir,
+                    &format!("ok js={js_w}x{js_h} client={}x{} sf={sf} {}", sz.width, sz.height, probe),
+                );
+            }
+        }
+        return;
+    }
+    // 节流 5 秒：心跳每 3 秒一次，避免连续纠正造成抖动
+    if let Ok(mut last) = LAST_FIX.lock() {
+        if let Some(t) = *last {
+            if t.elapsed() < Duration::from_secs(5) {
+                return;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+    note_size(
+        data_dir,
+        &format!("mismatch js={js_w}x{js_h} client={}x{} sf={sf} -> resync", sz.width, sz.height),
+    );
+    startup::resync_webview(wv);
+}
+
+/// 尺寸校验落盘（追加，失败静默）：排查「界面按旧尺寸布局、底部空白」时据此定位。
+fn note_size(data_dir: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let p = data_dir.join("webview-size.log");
+    // 便携/全新环境下 data 目录可能尚不存在：先建目录，避免日志静默丢失
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{t} {line}");
+    }
 }
 
 /// 前端入口脚本已执行：标记页面加载成功并立即显示主窗口（幂等）

@@ -10,7 +10,9 @@ repository = "https://github.com/fengxue409/servicepilot"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# unstable：启用 Manager::get_webview（合成器自愈需要 webview 级 hide/show，
+# WebviewWindow 的 hide 是整个窗口隐藏，会闪任务栏，不能用）
+tauri = { version = "2", features = ["tray-icon", "image-png", "unstable"] }
 # 自绘标题栏的 8 向边缘缩放（start_resize_dragging 的方向枚举来自此 crate）
 tauri-runtime = "2"
 # 单实例：第二个实例启动时通知已有实例唤起主窗口后自行退出（更新接力依赖
