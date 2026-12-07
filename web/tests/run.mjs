@@ -59,5 +59,23 @@ eq("状态:已退出含码", stateText({ state: "exited", exit_code: 1 }), "已�
 eq("状态:构建中", stateText({ state: "stopped", phase: "building" }), "构建中");
 eq("时长:hh:mm:ss", fmtUptime(3661), "01:01:01");
 
+// ---- 常用命令安全收录 ----
+import { isSafeCmd } from "../src/stores/termhist.js";
+eq("安全:git status", isSafeCmd("git status"), true);
+eq("安全:npm run dev", isSafeCmd("npm run dev"), true);
+eq("安全:code .（VS Code CLI）", isSafeCmd("code ."), true);
+eq("安全:dir 前后空白", isSafeCmd("  dir  "), true);
+eq("安全:ipconfig 收录（正常执行即历史）", isSafeCmd("ipconfig"), true);
+eq("安全:ipconfig /flushdns 收录", isSafeCmd("ipconfig /flushdns"), true);
+eq("安全:netstat -ano 收录", isSafeCmd("netstat -ano"), true);
+eq("危险:Format-Volume 不收录", isSafeCmd("Format-Volume C"), false);
+eq("危险:rm -rf 不收录", isSafeCmd("rm -rf /"), false);
+eq("危险:git push --force 不收录", isSafeCmd("git push --force"), false);
+eq("危险:git reset --hard 不收录", isSafeCmd("git reset --hard HEAD~1"), false);
+eq("危险:复合命令不收录", isSafeCmd("echo hi && Format-Volume C"), false);
+eq("危险:管道/重定向不收录", isSafeCmd("type a.txt > b.txt"), false);
+eq("危险:卸载类不收录", isSafeCmd("pip uninstall numpy"), false);
+eq("危险:关机类不收录", isSafeCmd("shutdown /s /t 0"), false);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
