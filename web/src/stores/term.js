@@ -86,6 +86,8 @@ export async function pollTerm() {
     for (const s of list) {
       if (runPrevRunning.get(s.id) && !s.running) {
         termState.histPos.set(s.id, (termState.hist.get(s.id) || []).length);
+        // 命令正常执行完毕（非 killed/failed）才记录为常用命令（安全过滤见 stores/termhist.js）
+        if (s.last?.state === "success") recordCmd(s.last.command);
       }
       runPrevRunning.set(s.id, !!s.running);
     }
@@ -157,34 +159,42 @@ export async function closeTermSessionFor(sid) {
 
 // ---------------- 命令智能补全 ----------------
 // 命令历史与热度评分见 stores/termhist.js（与 TermPanel 共用）
-import { CMDHIST, COMMON_CMDS, cmdHeat, recordCmd } from "./termhist.js";
+import { CMDHIST, BUILTIN_CMDS, cmdHeat, recordCmd } from "./termhist.js";
 
 // 模糊匹配评分在 lib/fuzzy.js（纯函数，可 node 单测）
 import { fuzzyScore } from "../lib/fuzzy.js";
 
-export const suggest = reactive({ items: [], sel: 0, open: false });
-let sugHidden = false;
+export const suggest = reactive({ items: [], sel: 0, open: false, hidden: false });
+// hidden 必须是响应式的：showSuggest 计算属性在面板收起时会短路跳过 items 依赖
+// （suggest.items.length 未跟踪），若 hidden 用普通变量，收起后输入新内容面板
+// 不会重开，直到下一次 poll 替换 sessions「顺便」触发重算（最长滞后 1s）
 
 function computeSuggestions(val) {
   val = val.trim();
+  // 空输入：面板保持隐藏（输入框为空时不显示命令提示/建议）
   if (!val) {
     suggest.items = [];
+    suggest.sel = 0;
     return;
   }
   const entries = [...CMDHIST.entries()].map(([cmd, e]) => ({ cmd, heat: cmdHeat(e) }));
   const list = [];
   for (const { cmd, heat } of entries) {
     const m = fuzzyScore(val, cmd);
-    if (m >= 0) list.push({ cmd, score: m * 1000 + heat });
+    if (m >= 0) list.push({ cmd, score: m * 1000 + heat, src: "hist" }); // 匹配等级主导，同级比热度
   }
-  for (const cmd of COMMON_CMDS) {
-    if (!entries.some((e) => e.cmd === cmd) && fuzzyScore(val, cmd) >= 60) {
-      list.push({ cmd, score: fuzzyScore(val, cmd) });
+  // 内置命令兜底（仅前缀/子串命中，排历史之后；已收录进历史的内置项跳过避免重复）
+  for (const b of BUILTIN_CMDS) {
+    if (!entries.some((e) => e.cmd === b.cmd) && fuzzyScore(val, b.cmd) >= 60) {
+      list.push({ cmd: b.cmd, score: fuzzyScore(val, b.cmd), src: "builtin", desc: b.desc });
     }
   }
   const list2 = list
     .filter((it) => it.cmd.toLowerCase() !== val.toLowerCase())
-    .sort((a, b) => b.score - a.score || a.cmd.localeCompare(b.cmd));
+    // 分组排序：常用命令（用户安全历史）在前，内置命令在后，组内按匹配分/字典序
+    .sort((a, b) =>
+      (a.src === "builtin" ? 1 : 0) - (b.src === "builtin" ? 1 : 0) ||
+      b.score - a.score || a.cmd.localeCompare(b.cmd));
   suggest.items = list2.slice(0, 8);
   suggest.sel = 0;
 }
@@ -241,7 +251,7 @@ function maybePathSuggest(val, dirsOnly) {
           tag: e.is_dir ? "📁" : "📄",
         }));
       suggest.sel = 0;
-      sugHidden = false;
+      suggest.hidden = false;
       termPanelHooks?.onSuggestChanged?.();
     })
     .catch(() => {});
@@ -256,7 +266,7 @@ export function hideSuggest() {
 // 输入变化后重算建议
 export function refreshSuggest(val) {
   dirSuggestTick++;
-  sugHidden = false;
+  suggest.hidden = false;
   if (CD_RE.test(val)) {
     suggest.items = [];
     suggest.open = false;
@@ -276,7 +286,7 @@ export function refreshSuggest(val) {
 
 export function shouldShowSuggest() {
   const s = activeSession();
-  return !!(s && !s.running && !sugHidden && suggest.items.length);
+  return !!(s && !s.running && !suggest.hidden && suggest.items.length);
 }
 
 export function acceptSuggestion(cmd, keepSel = false, isDir = false) {
@@ -291,8 +301,22 @@ export function acceptSuggestion(cmd, keepSel = false, isDir = false) {
     const h = termState.hist.get(termState.active);
     if (h) termState.histPos.set(termState.active, h.length);
   }
-  sugHidden = false;
-  termPanelHooks?.onSuggestChanged?.();
+  suggest.hidden = false;
+  if (keepSel) {
+    // 方向键在列表内切换：面板保持打开，列表不动
+    termPanelHooks?.onSuggestChanged?.();
+    return;
+  }
+  if (isDir) {
+    // 补全目录后继续下一级：按新输入重算（面板留在原位、内容换成新目录）
+    refreshSuggest(value);
+    return;
+  }
+  // 补全整条命令后必须收起：否则面板会一直挂着补全前的旧列表
+  // （输入已变、候选未变，看起来就像「重复弹出/重复渲染」），
+  // 直到下次输入变化再重新弹出。
+  hideSuggest();
+  suggest.hidden = true;
 }
 
 export function moveSuggestSel(dir) {
@@ -306,7 +330,7 @@ export function moveSuggestSel(dir) {
 
 export function markSuggestEscaped() {
   hideSuggest();
-  sugHidden = true; // Esc 关闭后不再自动弹出，直到输入变化（refreshSuggest 重置）
+  suggest.hidden = true; // Esc 关闭后不再自动弹出，直到输入变化（refreshSuggest 重置）
 }
 
 // ---------------- 历史 ----------------
@@ -324,7 +348,7 @@ export function histNav(sid, dir) {
   const h = termState.hist.get(sid) || [];
   if (!h.length) return;
   hideSuggest();
-  sugHidden = false;
+  suggest.hidden = false;
   let pos = termState.histPos.get(sid) ?? h.length;
   if (pos === h.length) termState.draft.set(sid, termPanelHooks?.getInput?.() ?? "");
   pos = Math.max(0, Math.min(h.length, pos + dir));
@@ -348,7 +372,6 @@ export async function runCmd(input) {
   try {
     await invoke("term_submit", { id: s.id, command: cmd });
     pushHist(s.id, cmd);
-    recordCmd(cmd);
     termState.draft.set(s.id, "");
     termState.histPos.set(s.id, (termState.hist.get(s.id) || []).length);
     hideSuggest();

@@ -516,7 +516,7 @@ body {
 .sp-nav-toggle:hover { background: var(--sp-bg-hover); color: var(--sp-ink-1); }
 .sp-tabbar {
   height: var(--sp-tabbar-h); flex: 1 1 auto; min-width: 0;
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: flex-end; gap: 0;
   padding: 0 12px; overflow-x: auto; overflow-y: hidden; background: transparent; border: 0;
   scrollbar-width: none;
 }
@@ -528,18 +528,41 @@ body {
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 26px, #000 calc(100% - 26px), transparent);
   mask-image: linear-gradient(90deg, transparent, #000 26px, #000 calc(100% - 26px), transparent);
 }
+/* Chrome 风格标签：非激活透明融入玻璃条，激活为与内容区同色的抬升面片，
+   顶角圆弧 + 底部外扩连接曲线（Chrome 招牌形状），与下方页面同底色，
+   视觉上“长”在内容区上；层级确保激活片及其曲线压在相邻标签之上 */
 .app-tab {
-  display: flex; align-items: center; gap: 6px; padding: 0 6px 0 10px; height: 28px; cursor: pointer;
-  font-size: var(--sp-text-sm); color: var(--sp-ink-2); white-space: nowrap;
-  border-radius: var(--sp-radius-sm); position: relative; max-width: 200px; flex: none;
-  border: 1px solid transparent;
-  transition: background var(--sp-dur) var(--sp-ease), color var(--sp-dur) var(--sp-ease), border-color var(--sp-dur) var(--sp-ease);
+  display: flex; align-items: center; gap: 6px; padding: 0 6px 0 12px;
+  height: calc(var(--sp-tabbar-h) - 8px); cursor: pointer;
+  font-size: var(--sp-text-sm); font-weight: 400; color: var(--sp-ink-2); white-space: nowrap;
+  border-radius: 9px 9px 0 0; position: relative; max-width: 200px; flex: none;
+  border: 0; background: transparent;
+  transition: background var(--sp-dur) var(--sp-ease), color var(--sp-dur) var(--sp-ease);
 }
-.app-tab:hover { background: var(--sp-bg-hover); color: var(--sp-ink-1); }
+.app-tab:hover { background: var(--sp-bg-hover); color: var(--sp-ink-1); z-index: 1; }
+.app-tab:active { background: var(--sp-bg-active); }
+.app-tab:focus-visible { outline: 2px solid var(--sp-accent); outline-offset: -2px; }
 .app-tab.active {
-  background: var(--sp-bg-active); color: var(--sp-ink-1); font-weight: 500;
-  border-color: var(--sp-glass-border);
-  box-shadow: inset 0 1px 0 var(--sp-glass-edge), var(--sp-shadow-1);
+  background: var(--sp-bg-page); color: var(--sp-ink-1); font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 var(--sp-glass-edge),
+    inset 1px 0 0 var(--sp-glass-border), inset -1px 0 0 var(--sp-glass-border),
+    var(--sp-shadow-1);
+  z-index: 2;
+}
+/* 底部连接曲线：与激活面同色的外扩圆弧，左各一 */
+.app-tab.active::before,
+.app-tab.active::after {
+  content: ""; position: absolute; bottom: 0; width: 9px; height: 9px;
+  pointer-events: none;
+}
+.app-tab.active::before {
+  left: -9px;
+  background: radial-gradient(circle at 0 0, transparent 9px, var(--sp-bg-page) 9.5px);
+}
+.app-tab.active::after {
+  right: -9px;
+  background: radial-gradient(circle at 100% 0, transparent 9px, var(--sp-bg-page) 9.5px);
 }
 .app-tab-ico { color: var(--sp-ink-3); font-size: var(--sp-text-xs); transition: color var(--sp-dur) var(--sp-ease); }
 .app-tab.active .app-tab-ico { color: var(--sp-accent); }
@@ -548,10 +571,11 @@ body {
   flex: none; width: 16px; height: 16px; display: grid; place-items: center;
   padding: 0; margin-right: -2px; border: 0; background: transparent;
   color: var(--sp-ink-3); font-size: 10px; line-height: 1; font-family: inherit;
-  border-radius: 4px; cursor: pointer;
+  border-radius: 50%; cursor: pointer;
   opacity: 0; transition: opacity var(--sp-dur) var(--sp-ease), background var(--sp-dur) var(--sp-ease), color var(--sp-dur) var(--sp-ease);
 }
 .app-tab-x:hover { color: var(--sp-ink-1); background: var(--sp-bg-hover); }
+.app-tab.active .app-tab-x:hover { background: var(--sp-bg-active); filter: brightness(0.92); }
 .app-tab-x:active { transform: scale(0.85); }
 .app-tab:hover .app-tab-x, .app-tab.active .app-tab-x { opacity: 1; }
 
@@ -856,8 +880,14 @@ body {
 /* 终端面板直接挂在 .sp-page-host（块级容器）下，flex:1 不生效会塌成内容高，
    这里绝对定位铺满宿主并保留与日志卡一致的边距与圆角；命令建议面板以本卡为定位基准 */
 .term-card {
-  position: absolute; inset: 16px 28px 24px; z-index: 1;
-  margin: 0; border-radius: var(--sp-radius-lg);
+  position: absolute; top: 16px; right: 28px; bottom: 24px; left: 28px; z-index: 1;
+  margin: 0; border-radius: var(--sp-radius-lg); overflow: clip;
+  /* 终端卡主动放弃毛玻璃：backdrop-filter 会把整卡提升为一个独立合成图层，
+     WebView2 在窗口变大（启动即最大化最典型）后不会重栅格化这层里的旧内容，
+     表现为卡片下半截停在旧帧、露出卡片底色，拉一下窗口才恢复。
+     卡内几乎全是深色输出区，毛玻璃在视觉上可忽略；去掉后内容回到页面图层，
+     随窗口一起正确重绘。 */
+  -webkit-backdrop-filter: none; backdrop-filter: none;
 }
 .term-toolbar {
   display: flex; align-items: center; gap: 10px; padding: 8px 14px;
@@ -870,13 +900,14 @@ body {
 .term-stream { display: none; }
 .term-line { white-space: pre-wrap; word-break: break-all; }
 .term-line.err { color: #e5685f; }
-.term-line.sys { color: #7a8290; font-style: italic; }
+/* 命令回显/终端系统行（sys）：与提示符同色保持绿色显示——运行中的命令行始终可辨 */
+.term-line.sys { color: #3fbf83; font-style: normal; }
 .term-input-line { display: flex; white-space: pre; color: var(--term-fg); font-family: var(--sp-font-mono); }
 .t-prompt { color: #3fbf83; flex: none; }
 .t-caret { background: #d5dae1; color: #12151a; min-width: 1px; }
 .term-input-line.busy .t-text, .term-input-line.busy .t-caret, .term-input-line.busy .t-tail { opacity: 0.45; }
 .t-ghost { color: #6e7681; }
-.term-ghost-input { position: absolute; opacity: 0; width: 1px; height: 1px; border: 0; padding: 0; }
+.term-ghost-input { position: absolute; top: 0; left: 0; opacity: 0; width: 1px; height: 1px; border: 0; padding: 0; }
 .term-status {
   flex: none; padding: 7px 14px; font-size: var(--sp-text-xs);
   background: transparent; border-top: 1px solid var(--sp-hairline);
@@ -885,14 +916,27 @@ body {
 .term-status.run { color: var(--sp-wait); } .term-status.ok { color: var(--sp-run); }
 .term-status.kill { color: var(--sp-wait); } .term-status.err { color: var(--sp-halt); }
 
-/* 终端建议面板 */
+/* 终端建议面板：Teleport 到 body + 固定定位。
+   不放在终端卡里，卡片塌缩/裁剪/重光栅都不会影响它，它的开合也不会反过来牵动卡片布局。 */
 .term-suggest {
-  position: absolute; display: none; min-width: 260px; max-width: 460px;
+  position: fixed; top: 0; left: 0; display: none;
+  min-width: min(260px, calc(100vw - 12px)); max-width: min(460px, calc(100vw - 12px));
   background: var(--sp-surface); border: 1px solid var(--sp-hairline-strong);
   border-radius: var(--sp-radius-md); box-shadow: var(--sp-shadow-2);
-  z-index: 80; overflow: hidden; padding: 3px;
+  z-index: 80; padding: 3px;
+  /* 定位由 JS 写入 transform（见 TermPanel.positionSuggest）：合成器层面平移，
+     不触发旧位置重绘——反复改 top/left 时 WebView2 会把旧位置留成残影。
+     max-height 由 JS 按可用空间写入，超出时面板内部滚动，绝不覆盖输入行。 */
+  transform: translate3d(0, 0, 0);
+  overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
 }
 .term-suggest.open { display: block; }
+/* 分组标题：清晰区分「常用命令」（用户安全历史）与「内置命令」（内置清单）等来源 */
+.sg-group {
+  padding: 4px 8px 2px; font-size: 10px; color: var(--sp-ink-3);
+  letter-spacing: 0.08em; user-select: none;
+}
+.sg-group:not(:first-child) { border-top: 1px solid var(--sp-hairline); margin-top: 3px; padding-top: 6px; }
 .term-suggest-item {
   display: flex; align-items: center; gap: 8px; padding: 5px 8px; cursor: pointer;
   font-family: var(--sp-font-mono); font-size: var(--sp-text-sm); border-radius: var(--sp-radius-sm);
@@ -1149,7 +1193,9 @@ body {
 
 /* 复选框 / 单选 / 开关：勾选色已由 --primary-* 对齐强调色，这里补形态与悬停 */
 .arco-checkbox { font-size: var(--sp-text-base); color: var(--sp-ink-1); }
-.arco-checkbox .arco-checkbox-icon {
+/* 仅限定未选中态：与 Arco 的 .arco-checkbox-checked .arco-checkbox-icon 同优先级，
+   打包环境 CSS 注入顺序与 dev 相反，不限定会让选中蓝底被覆盖（复选框勾选后视觉空心） */
+.arco-checkbox:not(.arco-checkbox-checked):not(.arco-checkbox-indeterminate) .arco-checkbox-icon {
   border-radius: 4px; background: var(--sp-bg-input); border-color: var(--sp-hairline-strong);
   transition: background-color var(--sp-dur) var(--sp-ease), border-color var(--sp-dur) var(--sp-ease);
 }
@@ -1157,7 +1203,7 @@ body {
   border-color: rgb(var(--primary-6));
 }
 .arco-checkbox-disabled .arco-checkbox-icon { opacity: 0.45; }
-.arco-radio-group-button .arco-radio-button {
+.arco-radio-group-button .arco-radio-button:not(.arco-radio-checked) {
   background: var(--sp-bg-input); border-color: var(--sp-glass-border); color: var(--sp-ink-2);
 }
 .arco-radio-group-button .arco-radio-button:not(.arco-radio-button-checked):hover {
@@ -1260,7 +1306,9 @@ html[data-theme] .arco-btn.arco-btn-primary.arco-btn-disabled:not(.arco-btn-stat
   .ph-logs .ph-log-card { flex: none; }
   .ph-logs .ph-log-body { max-height: 220px; flex: none; }
   .log-card { margin: 14px 20px 20px; }
-  .term-card { inset: 14px 20px 20px; }
+  /* 终端卡是绝对定位铺满宿主的，margin 必须为 0：否则会叠在 inset 之上，
+     左右/上下各多出一份边距（底部 20px 变 40px），看起来就是「底部间距错乱」 */
+  .term-card { top: 14px; right: 20px; bottom: 20px; left: 20px; margin: 0; }
   .topbar { padding: 14px 20px 12px; }
 }
 
@@ -1289,7 +1337,7 @@ html[data-theme] .arco-btn.arco-btn-primary.arco-btn-disabled:not(.arco-btn-stat
   .project-home { padding: 14px 14px 20px; gap: 12px; }
   .ph-title { font-size: 19px; }
   .log-card { margin: 10px 14px 16px; }
-  .term-card { inset: 10px 14px 16px; }
+  .term-card { top: 10px; right: 14px; bottom: 16px; left: 14px; margin: 0; }
   .topbar { padding: 12px 14px 10px; }
 }
 

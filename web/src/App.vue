@@ -69,7 +69,7 @@
         <!-- 每个标签页一份持久组件实例，切换只切 v-show（状态/滚动/输入全保留） -->
         <ServicePage v-for="t in serviceTabs" :key="t.id" :tab="t" v-show="store.activeTabId === t.id" />
         <ProjectPage v-for="t in projectTabs" :key="t.id" :tab="t" v-show="store.activeTabId === t.id" />
-        <TermPanel v-show="view === 'term'" />
+        <TermPanel :visible="view === 'term'" v-show="view === 'term'" />
 
         <!-- 卡片放大遮罩 -->
         <div v-if="zoomActive" class="ph-zoom-overlay" @click="restoreZoom"></div>
