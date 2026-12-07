@@ -19,6 +19,7 @@ release/
 # 工作数据与临时产物（截图/日志/备份）
 /.workbuddy/
 /web/tests/*.png
+/web/tests/burst/
 /web/tests/probe-out.txt
 /2026-11-11.md
 
