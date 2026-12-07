@@ -181,7 +181,6 @@ const sgTop = ref(0), sgLeft = ref(0), sgMaxH = ref(0);
 // 首帧先量高度再定位：未定位前 visibility:hidden，避免面板在左上角闪一帧
 const sgReady = ref(false);
 const panelEl = ref(null);
-let lastHeal = 0; // 呈现自愈节流时间戳（见下方 healPaint）
 const showSuggest = computed(() => props.visible && shouldShowSuggest());
 watch(showSuggest, (open) => {
   suggest.open = open;
@@ -232,13 +231,9 @@ function positionSuggest() {
   sgReady.value = height > 0;
 }
 // 视口变化：断点可能跨越（卡片内联边距需交回 CSS），面板也要跟着输入行重定位
-let resizeHealT = 0;
 function onResize() {
   ensureCardFilled();
   scheduleSuggestPos();
-  // 窗口尺寸/最大化切换是瓦片陈旧的高发时刻：停止变化后强制一次全量重绘
-  clearTimeout(resizeHealT);
-  resizeHealT = setTimeout(healPaint, 300);
 }
 
 // 命令历史频次（tagOf 用）
@@ -275,31 +270,12 @@ const statusBar = computed(() => {
   return null;
 });
 
-// ---------------- 呈现层自愈 ----------------
-// 本机 WebView2 存在合成器瓦片陈旧问题（实测证据：心跳上报 js=client=1920x1032
-// 完全一致、DOM 布局正确，但屏幕长时间卡在旧帧/错位拼接，只有新失效区域重绘）。
-// 也就是说毛病不在布局也不在视口尺寸，而在「旧瓦片不再重光栅」。
-// 应对分两级（与 --disable-partial-raster、Rust 侧 webview hide/show 兜底组合）：
-// ① healPaint()：同一任务内 display:none → 强制布局 → 还原，全文档标记失效，
-//    下一帧所有瓦片全量重光栅。中间不产生任何帧，肉眼零闪烁。
-// ② 不再用 will-change 反复升降图层——层churn 本身可能助长瓦片陈旧。
-function healPaint() {
-  const now = Date.now();
-  if (now - lastHeal < 800) return;
-  lastHeal = now;
-  const b = document.body;
-  if (!b) return;
-  const d = b.style.display;
-  b.style.display = "none";
-  void b.offsetHeight; // 同步强制布局：整个文档进入失效待重绘状态
-  b.style.display = d;
-}
-// 兜底巡检：瓦片陈旧从 JS 侧无法直接探测，用低频全量重绘保证
-// 任何陈旧区域最多 8 秒内被强制刷新一次（开销 <2ms，肉眼不可感知）。
-setInterval(healPaint, 8000);
-// 陈旧帧恰好形成于启动窗口期（隐藏创建 → 按恢复的小尺寸渲染首帧 → maximize
-// 下发后未损坏瓦片不重光栅）：挂载后头几秒密集自愈，把启动期旧帧当场清掉。
-for (const t of [600, 1600, 3000, 5000]) setTimeout(healPaint, t);
+// ---------------- 呈现层说明 ----------------
+// 曾在此处放置 healPaint（body display:none 翻转强制全量重光栅）定时巡检，
+// 对抗软件合成时代的瓦片陈旧。2026-12-07 根因清除（进程内移除强制软件合成的
+// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS，GPU 合成恢复）后，这些 blanket 自愈
+// 只剩副作用——每次翻转都是一次整屏空白帧（真机连拍实测首页加载 17 次跳变）。
+// 已全部移除；真实失配由 Rust 侧心跳探针（verify_webview_size）兜底。
 
 // ---------------- 工具栏动作 ----------------
 async function onKindChange(v) {
@@ -510,7 +486,6 @@ function ensureCardFilled() {
     card.style.bottom = bp === 2 ? "16px" : bp === 1 ? "20px" : "24px";
     card.style.margin = "0";
     fillBp = bp;
-    healPaint(); // 卡片塌缩多半是陈旧图层的错，补一次全量重绘把真实尺寸画出来
   }
 }
 let cardFixRO = null;
@@ -553,7 +528,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("mousedown", onDocMousedown, true);
   window.removeEventListener("resize", onResize);
-  clearTimeout(resizeHealT);
   cancelAnimationFrame(sgRaf);
   cardFixRO?.disconnect();
   cardFixRO = null;
@@ -569,7 +543,6 @@ onMounted(() => {
       hideSuggest();
       markSuggestEscaped();
       elevOverride.value = null; // 覆盖层属于会话上下文，切换后回退到新会话真实值
-      healPaint(); // 会话/标签切换也是呈现陈旧的触发点
       focusInput();
     },
     onSuggestChanged: () => {},

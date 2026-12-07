@@ -1620,36 +1620,11 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 尺寸变化（含最大化/还原）：WebView2 合成器在尺寸切换时可能保留旧瓦片
-            // （实测：DOM 尺寸正确但屏幕卡旧帧，只有拖一下窗口才恢复）。在尺寸稳定
-            // 400ms 后对 webview 做一次隐藏/显示——controller.SetIsVisible(false→true)
-            // 会让 WebView2 丢弃合成树并全量重光栅，是比改边界更强的兜底自愈。
-            if let tauri::WindowEvent::Resized(_) = event {
-                if window.label() != "main" {
-                    return;
-                }
-                use std::time::Duration as SDur;
-                let app = window.app_handle().clone();
-                // 拖拽缩放会连续触发：记录事发尺寸，只有 400ms 后尺寸未再变（拖拽已停）
-                // 的那次才执行 hide/show，避免拖拽过程中反复重建合成树。
-                let settled = window.inner_size().unwrap_or_default();
-                std::thread::spawn(move || {
-                    std::thread::sleep(SDur::from_millis(400));
-                    if app.get_webview_window("main").and_then(|w| w.inner_size().ok()) != Some(settled) {
-                        return;
-                    }
-                    // 注意用 get_webview（webview 级可见性 → controller.SetIsVisible），
-                    // 而不是 get_webview_window().hide()（那是整个窗口隐藏，会闪任务栏）。
-                    // hide/show 之间必须隔出真实时间：背靠背调用会在同一合成周期内
-                    // 合并成「净变化为零」，丢弃合成树重建根本不会发生（与 set_bounds
-                    // 背靠背被合并是同一类问题，2026-12-07 实测复现）。
-                    if let Some(wv) = app.get_webview("main") {
-                        let _ = wv.hide();
-                        std::thread::sleep(SDur::from_millis(80));
-                        let _ = wv.show();
-                    }
-                });
-            }
+            // 尺寸变化（含最大化/还原）：不再无条件对 webview 做隐显重建——
+            // GPU 合成默认恢复后它是健康环境下肉眼可见的整屏闪烁（每次窗口
+            // 尺寸变化后闪一下，启动时最大化必触发一次）。兜底职责交给心跳
+            // 探针：verify_webview_size 检出 >8px 失配时才 resync_webview，
+            // 健康时零干预、零闪烁。
             // 关闭窗口 → 最小化到托盘（可在设置中关闭此行为）
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {                if window.label() == "main" {
                     let to_tray = window
