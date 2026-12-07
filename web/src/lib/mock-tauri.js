@@ -143,14 +143,44 @@ export function installMock() {
           case "proxy_ca_open_dir": return null;
           // 终端最小 mock：让预览能打开终端标签页、验证面板布局（打包产物不经过此分支）
           case "term_create":
-            return { id: 1, name: "", kind: "powershell", workdir: "F:\\idea\\works\\825\\gatt-v3", running: false, elevated: false };
-          case "term_list":
-            return [{ id: 1, name: "", kind: "powershell", workdir: "F:\\idea\\works\\825\\gatt-v3", running: false, elevated: false }];
-          case "term_read":
-            return { lines: [{ text: "PowerShell 7.6.0" }, { text: "PS F:\\idea\\works\\825\\gatt-v3> " }] };
-          case "term_remove": case "term_submit": case "term_kill": case "term_ctrl_c":
-          case "term_clear": case "term_set_elevated": case "term_update": case "term_list_dirs":
+            globalThis.__spTermElevated = false;
+            return { id: 1, name: "", kind: "powershell", workdir: "D:\\apps\\demo", running: false, elevated: false };
+          case "term_list": {
+            // 预览/自动化测试可设 globalThis.__spTermRunning = true 模拟命令执行中；
+            // term_submit 记录提交命令，结束后的 last 终态持续回传（与真实后端一致），
+            // 收录去重由前端 pollTerm 的 running→stopped 迁移条件保证，mock 不做清除
+            const lastCmd = globalThis.__spLastCmd;
+            const running = globalThis.__spTermRunning
+              ? { command: globalThis.__spTermRunningCmd || lastCmd || "npm run dev", pid: 4321, started_ms: Date.now() - 5000 }
+              : null;
+            return [{
+              id: 1, name: "", kind: "powershell", workdir: "D:\\apps\\demo",
+              elevated: !!globalThis.__spTermElevated, exec_count: 3,
+              running,
+              last: !running && lastCmd ? { state: "success", exit_code: 0, ms: 123, command: lastCmd } : null,
+            }];
+          }
+          case "term_read": {
+            // 布局复现：可预置 globalThis.__spTermLines = ["行1", ...] 注入输出（仅 mock）
+            const custom = globalThis.__spTermLines;
+            if (custom) return { lines: custom.map((t, i) => ({ text: t, seq: i + 1 })) };
+            return { lines: [{ text: "PowerShell 7.6.0" }, { text: "PS D:\\apps\\demo> " }] };
+          }
+          case "term_submit":
+            // 记录提交的命令：配合 __spTermRunning 开关模拟「执行成功」迁移，
+            // 供 pollTerm 的 running→stopped 分支验证 recordCmd 收录
+            globalThis.__spLastCmd = args.command;
             return "";
+          case "term_remove": case "term_kill": case "term_ctrl_c":
+          case "term_clear": case "term_update": case "term_list_dirs":
+            return "";
+          case "term_set_elevated":
+            // 可注入延迟/失败模拟真实 Tauri IPC 时序（打包环境往返几十至几百毫秒）
+            if (globalThis.__spFailElevated) {
+              return new Promise((_, rej) => setTimeout(() => rej(new Error("mock: 提权设置失败")), globalThis.__spMockIpcDelay || 0));
+            }
+            globalThis.__spTermElevated = !!args.on;
+            return new Promise((r) => setTimeout(() => r(""), globalThis.__spMockIpcDelay || 0));
           // 启动/窗口控制命令：预览环境空操作即可
           case "window_ready": case "report_fatal_error": case "window_minimize":
           case "window_toggle_maximize": case "window_start_resize": case "window_close": return null;

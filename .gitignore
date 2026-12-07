@@ -31,3 +31,6 @@ Thumbs.db
 
 # 测试残留
 unused
+/web/.tmp-chrome*/
+/web/tests/*.db
+/web/tests/*.db-journal
