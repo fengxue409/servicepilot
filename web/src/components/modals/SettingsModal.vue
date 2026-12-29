@@ -158,6 +158,10 @@ import { store, modals, toast, saveSettings, effectsMode, applyEffects } from ".
 
 const m = modals.settings;
 const s = computed(() => store.settings || {});
+// 模板统一走 save(patch)：委托 store.saveSettings（失败 toast、主题应用均在内部处理）
+function save(patch) {
+  return saveSettings(patch);
+}
 // 视觉效果偏好：localStorage 来源，弹窗卸载重挂时重读；选中后同步回 ref 以驱动单选组
 const fxMode = ref(effectsMode());
 function onFx(v) {
