@@ -90,29 +90,55 @@ fn log_resync(sz: tauri::PhysicalSize<u32>) {
 
 /// 显示主窗口（幂等，可安全从页面事件 / IPC 命令 / 兜底定时器多处调用）
 pub fn reveal(app: &tauri::AppHandle) {
+    // 主视图可能尚未创建：Tauri 的 setup 先于配置窗口执行，冷启动时 WebView2
+    // 初始化可能超过兜底 3 秒——此时不消耗显示许可，把显示机会留给下一次
+    // 触发（window_ready 在 webview 内执行，届时窗口必然存在）
+    let Some(w) = app.get_webview_window("main") else {
+        note_reveal(app, "no-window-yet");
+        return;
+    };
     if !take_reveal(&REVEALED) {
+        note_reveal(app, "flag-already-taken");
         return;
     }
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-        // 窗口状态恢复分两阶段：隐藏期间只挪了屏（见 window_state::restore），
-        // 真正的尺寸/模式变化在这里——窗口**可见后**——才应用。隐藏期间
-        // maximize/set_size 会让 WebView2 合成器停在前尺寸的最后一帧，show 后
-        // 一直呈现旧帧；可见 resize 与用户手动最大化同路径，合成器逐帧跟随。
-        std::thread::spawn(move || {
-            // 先给创建尺寸的首帧留一拍呈现时间，再执行可见恢复，
-            // 避免首帧未提交就切到最大化、合成器直接沿用旧表面
-            thread::sleep(Duration::from_millis(120));
-            crate::window_state::apply_pending(&w);
-            // 启动期不再做任何无条件自愈（resync 抖动 / 窗口级 +2px 循环 /
-            // webview 隐显切换均已移除）：GPU 合成已默认恢复（进程内移除了
-            // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS），这些 blanket 自愈在健康
-            // 环境下全部是肉眼可见的闪烁（2026-12-07 连拍实测 17 次跳变）。
-            // 兜底职责交给心跳探针：verify_webview_size 检出 >8px 失配时
-            // 才做 resync_webview，健康时零干预、零闪烁。
-        });
+    let shown = w.show();
+    note_reveal(app, &format!("show called ok={}", shown.is_ok()));
+    let _ = w.unminimize();
+    let _ = w.set_focus();
+    std::thread::sleep(Duration::from_millis(300));
+    note_reveal(app, &format!("is_visible_after_show={:?}", w.is_visible()));
+    // 窗口状态恢复分两阶段：隐藏期间只挪了屏（见 window_state::restore），
+    // 真正的尺寸/模式变化在这里——窗口**可见后**——才应用。隐藏期间
+    // maximize/set_size 会让 WebView2 合成器停在前尺寸的最后一帧，show 后
+    // 一直呈现旧帧；可见 resize 与用户手动最大化同路径，合成器逐帧跟随。
+    std::thread::spawn(move || {
+        // 先给创建尺寸的首帧留一拍呈现时间，再执行可见恢复，
+        // 避免首帧未提交就切到最大化、合成器直接沿用旧表面
+        thread::sleep(Duration::from_millis(120));
+        crate::window_state::apply_pending(&w);
+        // 启动期不再做任何无条件自愈（resync 抖动 / 窗口级 +2px 循环 /
+        // webview 隐显切换均已移除）：GPU 合成已默认恢复（进程内移除了
+        // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS），这些 blanket 自愈在健康
+        // 环境下全部是肉眼可见的闪烁（2026-12-07 连拍实测 17 次跳变）。
+        // 兜底职责交给心跳探针：verify_webview_size 检出 >8px 失配时
+        // 才做 resync_webview，健康时零干预、零闪烁。
+    });
+}
+
+/// reveal 路径取证日志（追加到 data/startup-debug.log，失败静默）
+fn note_reveal(app: &tauri::AppHandle, line: &str) {
+    use std::io::Write;
+    let dir = app
+        .try_state::<crate::AppState>()
+        .map(|s| s.data_dir.clone())
+        .unwrap_or_else(|| std::env::temp_dir());
+    let p = dir.join("startup-debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{t} {line}");
     }
 }
 
