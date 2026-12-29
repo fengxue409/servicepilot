@@ -16,20 +16,20 @@
         <div class="p-row1">
           <button class="p-tw" :class="{ collapsed: isCollapsed(p.id) }"
                   :title="isCollapsed(p.id) ? '展开服务列表' : '收起服务列表'"
-                  @click.stop="toggleCollapse(p.id)">▾</button>
+                  @click.stop="toggleCollapse(p.id)"><SpIcon name="chevron-down" :size="11" /></button>
           <span class="p-name" :title="p.name">{{ p.name }}</span>
           <span class="p-id" :title="p.id">({{ p.id }})</span>
           <span class="p-actions" @click.stop>
             <button class="p-btn" :class="{ loading: pBusy(p, 'start') }" :disabled="pLocked(p)"
-                    title="一键启动全部服务（按依赖顺序）" @click="projAction(p.id, 'proj_start')">▶</button>
+                    title="一键启动全部服务（按依赖顺序）" @click="projAction(p.id, 'proj_start')"><SpIcon name="play" :size="11" /></button>
             <button class="p-btn" :class="{ loading: pBusy(p, 'stop') }" :disabled="pLocked(p)"
-                    title="一键停止全部服务（按依赖逆序）" @click="projAction(p.id, 'proj_stop')">■</button>
-            <button class="p-btn" title="克隆项目（含全部服务）" @click="projMenuAct('clone', p.id)">⧉</button>
-            <button class="p-btn" title="编辑项目（ID/名称/备注/工作空间）" @click="projMenuAct('edit', p.id)">✎</button>
-            <button class="p-btn" title="打开终端（以项目工作空间为起始目录）" @click="projMenuAct('term', p.id)">⌨</button>
+                    title="一键停止全部服务（按依赖逆序）" @click="projAction(p.id, 'proj_stop')"><SpIcon name="square" :size="11" /></button>
+            <button class="p-btn" title="克隆项目（含全部服务）" @click="projMenuAct('clone', p.id)"><SpIcon name="copy" :size="11" /></button>
+            <button class="p-btn" title="编辑项目（ID/名称/备注/工作空间）" @click="projMenuAct('edit', p.id)"><SpIcon name="pencil" :size="11" /></button>
+            <button class="p-btn" title="打开终端（以项目工作空间为起始目录）" @click="projMenuAct('term', p.id)"><SpIcon name="terminal" :size="11" /></button>
           </span>
         </div>
-        <div v-if="p.workdir && !isCollapsed(p.id)" class="p-ws" :title="`工作空间: ${p.workdir}`">⎇ {{ baseName(p.workdir) }}</div>
+        <div v-if="p.workdir && !isCollapsed(p.id)" class="p-ws" :title="`工作空间: ${p.workdir}`"><SpIcon name="git" :size="11" /> {{ baseName(p.workdir) }}</div>
         <div v-else-if="isCollapsed(p.id) && itemsOf(p).length" class="p-ws">{{ itemsOf(p).length }} 个服务</div>
       </div>
       <template v-if="!isCollapsed(p.id)">
@@ -65,6 +65,7 @@
 <script setup>
 import { reactive } from "vue";
 import { invoke } from "../lib/ipc.js";
+import SpIcon from "./SpIcon.vue";
 import {
   store, openServiceTab, openProjectTab, projAction, projMenuAct,
   doAction, stateText, stateClsOf, rowBusy, openCtxMenu, toast, refresh,

@@ -4,6 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ServicePilot 管理台</title>
+  <!-- 字体预加载：Manrope（UI）/ JetBrains Mono（数据），woff2 子集由 vite 从 public/fonts 打包 -->
+  <link rel="preload" href="/fonts/Manrope-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="/fonts/JetBrainsMono-latin.woff2" as="font" type="font/woff2" crossorigin />
   <script>
     // 防主题闪烁：localStorage 预应用上次主题（权威值在后端 settings.json）
     try { const t = localStorage.getItem("sp-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
@@ -21,20 +24,20 @@
     } catch (e) { document.documentElement.dataset.effects = "on"; }
     // 消除 WebView2 首帧白闪：按主题先铺底色（与 theme.css 的 --sp-bg-page 一致）
     document.documentElement.style.background =
-      document.documentElement.dataset.theme === "light" ? "#eef1f6" : "#0d1015";
+      document.documentElement.dataset.theme === "light" ? "#eef2fb" : "#0c1024";
   </script>
   <style>
     /* 启动层内联：不依赖 JS/CSS 加载，窗口一显示就是完整画面而非黑/空白 */
     #boot-splash {
       position: fixed; inset: 0; z-index: 2147483647;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
-      background: radial-gradient(720px 480px at 20% 0%, rgba(70,115,255,.22), transparent 62%), #0d1015;
-      color: #eceef2;
-      font-family: "IBM Plex Sans", "Microsoft YaHei UI", sans-serif;
+      background: radial-gradient(720px 480px at 20% 0%, rgba(110,139,255,.24), transparent 62%), #0c1024;
+      color: #eceef6;
+      font-family: "Manrope", "Microsoft YaHei UI", sans-serif;
       transition: opacity .42s cubic-bezier(.2,.7,.2,1);
     }
     html[data-theme="light"] #boot-splash {
-      background: radial-gradient(720px 480px at 20% 0%, rgba(70,115,255,.16), transparent 62%), #eef1f6; color: #16191d;
+      background: radial-gradient(720px 480px at 20% 0%, rgba(91,124,255,.18), transparent 62%), #eef2fb; color: #1b2130;
     }
     #boot-splash.hide { opacity: 0; pointer-events: none; }
     .boot-logo { width: 46px; height: 46px; filter: drop-shadow(0 6px 18px rgba(108,150,255,.45)); }

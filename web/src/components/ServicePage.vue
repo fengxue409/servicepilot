@@ -9,13 +9,15 @@
           <span class="sel-spacer"></span>
           <a-button type="primary" status="success" size="small" :loading="btnBusy('start')" :disabled="disStart"
                     title="启动 (Ctrl+Alt+S)" @click="doAction('svc_start', '启动', tab.key)">
-            {{ btnBusy("start") ? btnBusy("start").label + "中…" : "▶ 启动" }}
+            <SpIcon v-if="!btnBusy('start')" name="play" :size="12" />
+            {{ btnBusy("start") ? btnBusy("start").label + "中…" : "启动" }}
           </a-button>
           <a-button status="danger" size="small" :disabled="disStop" :loading="btnBusy('stop')"
-                    :title="stopTitle" @click="doAction('svc_stop', '停止', tab.key)">■ 停止</a-button>
+                    :title="stopTitle" @click="doAction('svc_stop', '停止', tab.key)"><SpIcon v-if="!btnBusy('stop')" name="square" :size="12" /> 停止</a-button>
           <a-button status="warning" size="small" :disabled="disRestart" :loading="btnBusy('restart')"
                     title="重启 (Ctrl+Alt+R)" @click="doAction('svc_restart', '重启', tab.key)">
-            {{ btnBusy("restart") ? btnBusy("restart").label + "中…" : "⟳ 重启" }}
+            <SpIcon v-if="!btnBusy('restart')" name="refresh" :size="12" />
+            {{ btnBusy("restart") ? btnBusy("restart").label + "中…" : "重启" }}
           </a-button>
           <a-button size="small" title="编辑 (Ctrl+Alt+E)" @click="editServiceFlow(tab.key)">编辑</a-button>
           <a-button size="small" title="克隆为副本（命令/目录/环境/端口/依赖全保留）(Ctrl+Alt+C)"
@@ -54,6 +56,7 @@ import {
 import { clearLogView } from "../lib/logbuffer.js";
 import { fmtUptime, isStartCmd } from "../lib/format.js";
 import LogView from "./LogView.vue";
+import SpIcon from "./SpIcon.vue";
 
 const props = defineProps({ tab: { type: Object, required: true } });
 

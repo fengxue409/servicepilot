@@ -6,12 +6,6 @@
       <div class="sp-bg-grid"></div>
       <div class="sp-bg-noise"></div>
     </div>
-    <!-- 窗口控制：去掉标题栏，按钮置于侧栏品牌行右端（窄屏落到顶栏左侧） -->
-    <div class="sp-win-controls">
-      <button class="sp-win-btn min" title="最小化" @mousedown.stop @click="winMin">−</button>
-      <button class="sp-win-btn max" title="最大化 / 还原" @mousedown.stop @click="winMax">□</button>
-      <button class="sp-win-btn sp-win-close" title="关闭" @mousedown.stop @click="winClose">×</button>
-    </div>
     <div class="sp-layout">
     <!-- 侧栏 -->
     <aside class="sp-side" :class="{ open: sideOpen }" @click="onSideClick">
@@ -27,24 +21,24 @@
         </div>
       </div>
       <div class="sp-side-actions">
-        <a-button size="small" class="sp-seg" title="新建项目（ID / 名称 / 工作空间）" @click="openAddProject"><span class="sp-seg-ico">⌂</span><span class="sp-seg-txt">项目</span></a-button>
-        <a-button size="small" class="sp-seg" title="新建服务（命令 / 目录 / 端口 / 依赖）" @click="openAddService"><span class="sp-seg-ico">▤</span><span class="sp-seg-txt">服务</span></a-button>
+        <a-button size="small" class="sp-seg" title="新建项目（ID / 名称 / 工作空间）" @click="openAddProject"><span class="sp-seg-ico"><SpIcon name="folder-plus" :size="13" /></span><span class="sp-seg-txt">项目</span></a-button>
+        <a-button size="small" class="sp-seg" title="新建服务（命令 / 目录 / 端口 / 依赖）" @click="openAddService"><span class="sp-seg-ico"><SpIcon name="layers" :size="13" /></span><span class="sp-seg-txt">服务</span></a-button>
         <span class="sp-side-sep" aria-hidden="true"></span>
-        <a-button size="small" class="sp-seg" :class="{ 'sp-active': view === 'term' }" title="新建终端标签页会话（类型取设置中的默认终端）" @click="onNewTerm"><span class="sp-seg-ico">⌨</span><span class="sp-seg-txt">终端</span></a-button>
-        <a-button size="small" class="sp-seg" title="设置" @click="modals.settings.visible = true"><span class="sp-seg-ico">⚙</span><span class="sp-seg-txt">设置</span></a-button>
+        <a-button size="small" class="sp-seg" :class="{ 'sp-active': view === 'term' }" title="新建终端标签页会话（类型取设置中的默认终端）" @click="onNewTerm"><span class="sp-seg-ico"><SpIcon name="terminal" :size="13" /></span><span class="sp-seg-txt">终端</span></a-button>
+        <a-button size="small" class="sp-seg" title="设置" @click="modals.settings.visible = true"><span class="sp-seg-ico"><SpIcon name="settings" :size="13" /></span><span class="sp-seg-txt">设置</span></a-button>
       </div>
       <SidebarTree />
       <transition name="fade">
         <div v-if="store.stagedVer" class="upd-ready" @click="applyStagedClick"
              title="点击重启应用并替换为新版本（运行中的服务不受影响）">
-          <span>⬆</span><span>{{ stagedText }}</span>
+          <span><SpIcon name="arrow-up" :size="13" /></span><span>{{ stagedText }}</span>
         </div>
       </transition>
       <div class="sp-side-foot" title="版本信息">
         <span>ServicePilot v{{ store.version || "…" }}</span>
         <em v-if="hasUpdate" class="upd-dot" title="发现新版本"></em>
         <span style="flex: 1"></span>
-        <button class="upd-check" :class="{ loading: checking }" title="检查更新" @click="checkUpdate">⟳</button>
+        <button class="upd-check" :class="{ loading: checking }" title="检查更新" @click="checkUpdate"><SpIcon name="refresh" :size="12" /></button>
       </div>
     </aside>
 
@@ -54,13 +48,19 @@
     <!-- 主区 -->
     <main class="sp-main">
       <div class="sp-topbar" data-tauri-drag-region>
-        <button class="sp-nav-toggle" title="项目与服务列表" @click="sideOpen = !sideOpen">☰</button>
+        <button class="sp-nav-toggle" title="项目与服务列表" @click="sideOpen = !sideOpen"><SpIcon name="menu" :size="16" /></button>
         <TabBar data-tauri-drag-region />
+        <!-- 窗口控制：Windows 原生风格，钉在顶栏右端，与标签条同行 -->
+        <div class="sp-win-controls">
+          <button class="sp-win-btn min" title="最小化" @mousedown.stop @click="winMin">&#x2500;</button>
+          <button class="sp-win-btn max" title="最大化 / 还原" @mousedown.stop @click="winMax">&#x25A1;</button>
+          <button class="sp-win-btn sp-win-close" title="关闭" @mousedown.stop @click="winClose">&#x2715;</button>
+        </div>
       </div>
       <div class="sp-page-host">
         <div v-if="!store.tabs.length" class="main-empty">
           <div class="main-empty-inner">
-            <div class="main-empty-ico">⌘</div>
+            <div class="main-empty-ico"><SpIcon name="command" :size="34" /></div>
             <div>在左侧选择一个服务或项目即可打开标签页</div>
             <div class="main-empty-sub">多个标签页可同时保持打开，随时切换、互不干扰</div>
           </div>
@@ -113,9 +113,16 @@ import {
   selectTermSession, bindTabLookup,
 } from "./stores/term.js";
 import SidebarTree from "./components/SidebarTree.vue";
+import SpIcon from "./components/SpIcon.vue";
 import TabBar from "./components/TabBar.vue";
 import ContextMenu from "./components/ContextMenu.vue";
 import ConfirmHost from "./components/ConfirmHost.vue";
+
+// 全局禁用浏览器默认右键菜单（右键操作统一走自绘菜单）；
+// 可编辑区域（输入框/文本域/终端）保留原生菜单以便复制粘贴
+document.addEventListener("contextmenu", (e) => {
+  if (!e.target.closest?.("input, textarea, [contenteditable], .xterm")) e.preventDefault();
+}, false);
 import ServicePage from "./components/ServicePage.vue";
 import ProjectPage from "./components/ProjectPage.vue";
 import TermPanel from "./components/TermPanel.vue";

@@ -16,7 +16,7 @@
       <a-checkbox v-model="autoscroll">自动滚动</a-checkbox>
       <a-button size="mini" :disabled="!sess" title="清空当前会话输出（保留会话）" @click="clearCmd()">清屏</a-button>
       <a-button v-if="sess?.running" status="danger" size="mini" title="终止正在执行的命令（整棵进程树）"
-                @click="killCmd">■ 中断</a-button>
+                @click="killCmd"><SpIcon name="square" :size="11" /> 中断</a-button>
     </div>
 
     <div ref="outEl" class="log-body term-out" @mouseup="onOutMouseUp" @scroll.passive="onOutScroll">
@@ -81,6 +81,7 @@ import {
 } from "../stores/term.js";
 import { store } from "../stores/store.js";
 import { invoke } from "../lib/ipc.js";
+import SpIcon from "./SpIcon.vue";
 
 const props = defineProps({ visible: Boolean });
 const sess = computed(() => activeSession());

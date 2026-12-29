@@ -8,7 +8,7 @@
         <span class="ph-spacer"></span>
         <a-button size="small" @click="modals.proxy.pid = tab.pid; modals.proxy.visible = true"
                   title="项目反向代理：本地端口监听、前缀匹配转发与兜底直通">⇄ 反向代理</a-button>
-        <a-button size="small" @click="openTerm" title="在项目工作空间目录打开终端">⌨ 项目终端</a-button>
+        <a-button size="small" @click="openTerm" title="在项目工作空间目录打开终端"><SpIcon name="terminal" :size="12" /> 项目终端</a-button>
 
         <!-- 服务状态条：一眼总览运行情况，点击直达服务页 -->
         <div v-if="svcCards.length" class="ph-status-strip">
@@ -162,14 +162,14 @@
             <span class="pill" :class="stateClsOf(card.row)">{{ stateText(card.row) }}</span>
             <span class="ph-log-spacer"></span>
             <a-button type="primary" status="success" size="mini" :disabled="card.row.state === 'running' || rowBusy(card.row)"
-                      title="启动该服务" @click="doAction('svc_start', '启动', card.key)">▶ 启动</a-button>
+                      title="启动该服务" @click="doAction('svc_start', '启动', card.key)"><SpIcon name="play" :size="11" /> 启动</a-button>
             <a-button status="danger" size="mini" :disabled="card.row.state !== 'running' && !rowBusy(card.row)"
-                      title="停止该服务" @click="doAction('svc_stop', '停止', card.key)">■ 停止</a-button>
+                      title="停止该服务" @click="doAction('svc_stop', '停止', card.key)"><SpIcon name="square" :size="11" /> 停止</a-button>
             <a-button status="warning" size="mini" :disabled="card.row.state !== 'running' || rowBusy(card.row)"
-                      title="重启该服务" @click="doAction('svc_restart', '重启', card.key)">⟳ 重启</a-button>
+                      title="重启该服务" @click="doAction('svc_restart', '重启', card.key)"><SpIcon name="refresh" :size="11" /> 重启</a-button>
             <a-button size="mini" @click="card.buf.autoscroll = !card.buf.autoscroll"
                       :title="card.buf.autoscroll ? '暂停自动滚动（当前开启）' : '恢复自动滚动（当前暂停）'">
-              {{ card.buf.autoscroll ? "⏸ 滚动" : "▶ 滚动" }}
+              <SpIcon :name="card.buf.autoscroll ? 'pause' : 'play'" :size="11" /> 滚动
             </a-button>
             <a-button size="mini" @click="clearCard(card)" title="清空当前显示（不影响日志文件）">清屏</a-button>
             <a-button size="mini" @click="zoomCardTo(cardEls.get(card.key))" title="放大 / 还原（Esc 也可还原）">⛶</a-button>
@@ -184,6 +184,7 @@
 <script setup>
 import { computed, inject, onMounted, reactive, ref, watch } from "vue";
 import { invoke } from "../lib/ipc.js";
+import SpIcon from "./SpIcon.vue";
 import {
   store, modals, openCtxMenu, toast, confirmBox, doAction, refresh,
   stateText, stateClsOf, rowBusy, loadPhSvcTail, makeLogBuf, commitLog, openServiceTab,
