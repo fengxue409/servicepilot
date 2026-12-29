@@ -35,3 +35,7 @@ unused
 /web/.tmp-chrome*/
 /web/tests/*.db
 /web/tests/*.db-journal
+
+# CDP 测试浏览器 profile 与截图
+/web/tests/.cdp-prof-*/
+/web/tests/*.png
