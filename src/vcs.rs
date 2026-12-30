@@ -468,7 +468,7 @@ fn manifest_text(proj: &str, vcs: &str, start: &str, end: &str, lines: &[String]
 
 /// 纯路径换算成安全的工作副本相对路径：拒绝空、绝对路径、盘符、`..` 段；
 /// 反斜杠归一为 /，去掉首部 /。不安全返回 None。
-fn safe_rel(path: &str) -> Option<String> {
+pub(crate) fn safe_rel(path: &str) -> Option<String> {
     let p = path.trim().replace('\\', "/");
     let p = p.trim_start_matches('/').to_string();
     if p.is_empty() || p.contains(':') {
@@ -635,7 +635,7 @@ fn collect_dir_files(dir: &Path, workdir: &Path) -> Result<Vec<(String, std::pat
 
 /// 极简 ZIP 写出器：STORE 方式（不压缩）、UTF-8 文件名、零第三方依赖。
 /// 补丁包场景 jar/exe 等本就是压缩过的二进制，压缩率收益趋近于零，不压缩换来实现极简。
-mod zipw {
+pub(crate) mod zipw {
     use std::io::Write;
 
     struct Central {

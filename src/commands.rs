@@ -79,6 +79,9 @@ CLI 与 GUI 共享运行状态，任一侧启动的服务在另一侧可见可�
   vcs patch <项目> <开始> <结束|latest> [补丁包.zip]
                                       区间导出补丁包（变更文件按目录结构打进 zip）
                                       省略目标时导出到「桌面\\ServicePilot导出\\」（git 支持哈希前缀）
+  vcs patch-diff <项目> <补丁包.zip>   补丁包与工作副本比对摘要（新增/变更/二进制/冲突）
+  vcs patch-import <项目> <zip> [--all | --file <路径>]...
+                                      补丁包导入（整包/按文件；行级选择请用 GUI 导入弹窗）
 日志
   logs <项目>/<服务> [行数]           查看最近日志（默认 50 行；logs x/y 3 = 最近 3 行）
   logs -f <项目>/<服务> [行数]        跟读日志（REPL 中按回车退出）；
@@ -1404,6 +1407,118 @@ fn default_export_dir(proj: &str, start: &str, end: &str, zip: bool) -> std::pat
         dir.push(format!("{proj}-{start}~{end}-{ts}"));
     }
     dir
+}
+
+/// vcs patch-diff <项目> <zip>：补丁包与工作副本比对摘要
+pub fn vcs_patch_diff_cmd(ctx: &mut Ctx, args: &[String]) {
+    let [pid, zip] = if args.len() >= 2 { [args[0].as_str(), args[1].as_str()] } else {
+        err_prefix("用法: vcs patch-diff <项目> <补丁包.zip>");
+        return;
+    };
+    let Some((dir, vcs)) = need_ws(ctx, pid) else { return };
+    match servicepilot::patch::load_patch(std::path::Path::new(&dir), std::path::Path::new(zip), &vcs) {
+        Ok(d) => {
+            for r in &d.rejected {
+                println!("{}✗ {} — {}{}", RED, r.0, r.1, RESET);
+            }
+            for f in &d.files {
+                let tag = match f.status.as_str() {
+                    "new" => format!("{}新增{}", GREEN, RESET),
+                    "same" => format!("{}一致{}", RESET, RESET),
+                    "changed" => format!("{}变更{}", YELLOW, RESET),
+                    "binary" => format!("{}二进制{}", YELLOW, RESET),
+                    "oversize" => format!("{}超大{}", YELLOW, RESET),
+                    s => s.to_string(),
+                };
+                let conf = if f.conflict { " ⚠本地有未提交修改" } else { "" };
+                println!("{tag} {} (+{} -{}){}",
+                    f.path, f.ins_count, f.del_count, conf);
+            }
+            let n = d.files.len();
+            ok_prefix(&format!("共 {} 个文件，拒绝 {} 条", n, d.rejected.len()));
+        }
+        Err(e) => err_prefix(&e),
+    }
+}
+
+/// vcs patch-import <项目> <zip> [--all | --file <路径>]...：补丁包导入（行级选择经 GUI）
+pub fn vcs_patch_import_cmd(ctx: &mut Ctx, args: &[String]) {
+    let Some(pid) = args.first() else {
+        err_prefix("用法: vcs patch-import <项目> <补丁包.zip> [--all | --file <路径>]...");
+        return;
+    };
+    let Some(zip) = args.get(1) else {
+        err_prefix("用法: vcs patch-import <项目> <补丁包.zip> [--all | --file <路径>]...");
+        return;
+    };
+    let mut all = false;
+    let mut files: Vec<String> = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => all = true,
+            "--file" => match args.get(i + 1) {
+                Some(f) => {
+                    files.push(f.replace('\\', "/").trim_start_matches('/').to_string());
+                    i += 1;
+                }
+                None => {
+                    err_prefix("--file 需要跟文件路径");
+                    return;
+                }
+            },
+            other => {
+                err_prefix(&format!("未知参数: {other}（--all 全包导入；--file <路径> 按文件整文件导入；行级导入请用 GUI）"));
+                return;
+            }
+        }
+        i += 1;
+    }
+    if !all && files.is_empty() {
+        err_prefix("未指定导入范围：--all 全包导入，或 --file <路径> 按文件导入（可多次）");
+        return;
+    }
+    let Some((dir, vcs)) = need_ws(ctx, pid) else { return };
+    // 先比对：--all 跳过 same；--file 校验路径存在
+    let d = match servicepilot::patch::load_patch(std::path::Path::new(&dir), std::path::Path::new(zip), &vcs) {
+        Ok(d) => d,
+        Err(e) => {
+            err_prefix(&e);
+            return;
+        }
+    };
+    let known: std::collections::HashSet<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+    for f in &files {
+        if !known.contains(f.as_str()) {
+            err_prefix(&format!("补丁包中不存在文件: {f}（拒绝导入）"));
+            return;
+        }
+    }
+    let selections: Vec<servicepilot::patch::FileSelection> = d
+        .files
+        .iter()
+        .filter(|f| f.status != "same")
+        .map(|f| servicepilot::patch::FileSelection {
+            path: f.path.clone(),
+            mode: if all || files.iter().any(|p| p == &f.path) { "all".into() } else { "none".into() },
+            lines: vec![],
+            wc_hash: Some(f.wc_hash.clone()),
+        })
+        .collect();
+    match servicepilot::patch::apply_patch(std::path::Path::new(&dir), std::path::Path::new(zip), &vcs, &selections) {
+        Ok(r) => {
+            for f in &r.files {
+                let tag = match f.action.as_str() {
+                    "applied" => format!("{}✓{}", GREEN, RESET),
+                    "failed" => format!("{}✗{}", RED, RESET),
+                    _ => format!("{}—{}", YELLOW, RESET),
+                };
+                println!("{tag} {}: {}", f.path, f.detail);
+            }
+            ok_prefix(&format!("导入完成：成功 {}，跳过 {}，失败 {}", r.applied, r.skipped, r.failed));
+        }
+        Err(e) => err_prefix(&e),
+    }
 }
 
 pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {

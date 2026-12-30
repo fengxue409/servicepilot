@@ -2924,6 +2924,7 @@ dependencies = [
  "chrono",
  "eframe",
  "encoding_rs",
+ "flate2",
  "http-body-util",
  "hyper",
  "hyper-tls",

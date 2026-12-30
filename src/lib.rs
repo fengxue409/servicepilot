@@ -12,6 +12,7 @@ pub mod ipc;
 pub mod logsink;
 pub mod manager;
 pub mod orchestrate;
+pub mod patch;
 pub mod ports;
 pub mod proxy;
 pub mod repl;

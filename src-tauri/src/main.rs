@@ -1199,6 +1199,45 @@ async fn vcs_export_patch(
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
+/// 补丁包加载比对：zip 条目 vs 当前工作副本，行级 diff + 合法性/冲突校验
+#[tauri::command]
+async fn vcs_patch_load(
+    state: tauri::State<'_, AppState>,
+    proj: String,
+    zip_path: String,
+) -> Result<servicepilot::patch::PatchDiff, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        servicepilot::patch::load_patch(std::path::Path::new(&dir), std::path::Path::new(zip_path.trim()), &vcs)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 补丁包导入：按整包/文件/变更行粒度应用，返回成功/失败/跳过明细
+#[tauri::command]
+async fn vcs_patch_apply(
+    state: tauri::State<'_, AppState>,
+    proj: String,
+    zip_path: String,
+    selections: Vec<servicepilot::patch::FileSelection>,
+) -> Result<servicepilot::patch::ApplyReport, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        servicepilot::patch::apply_patch(std::path::Path::new(&dir), std::path::Path::new(zip_path.trim()), &vcs, &selections)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
 // ---------------- 终端会话（多终端命令代理执行） ----------------
 
 fn term_kind(kind: &str) -> Result<term::Kind, String> {
@@ -1794,6 +1833,8 @@ fn main() {
             vcs_commit,
             vcs_export_files,
             vcs_export_patch,
+            vcs_patch_load,
+            vcs_patch_apply,
             get_settings,
             set_settings,
             ui_heartbeat,

@@ -96,8 +96,10 @@ fn run_oneshot_inner(args: &[String]) {
             Some("status") | Some("st") => commands::vcs_status_cmd(&mut ctx, &args[2..]),
             Some("export") => commands::vcs_export_cmd(&mut ctx, &args[2..]),
             Some("patch") => commands::vcs_patch_cmd(&mut ctx, &args[2..]),
+            Some("patch-diff") => commands::vcs_patch_diff_cmd(&mut ctx, &args[2..]),
+            Some("patch-import") => commands::vcs_patch_import_cmd(&mut ctx, &args[2..]),
             _ => {
-                eprintln!("用法: vcs log|status <项目> ｜ vcs export|patch <项目> <开始> <结束|latest> [目标]");
+                eprintln!("用法: vcs log|status <项目> ｜ vcs export|patch <项目> <开始> <结束|latest> [目标] ｜ vcs patch-diff|patch-import <项目> <zip>");
                 std::process::exit(2);
             }
         },
