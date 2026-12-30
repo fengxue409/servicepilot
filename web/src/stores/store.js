@@ -62,6 +62,7 @@ export const modals = reactive({
   vcslog: { visible: false, pid: null },
   vcsstatus: { visible: false, pid: null },
   vcsdiff: { visible: false, pid: null, rev: null, path: "", action: "" },
+  patchimport: { visible: false, pid: null },
   settings: { visible: false, enlarged: false },
   ignore: { visible: false, proj: null, file: "", content: "" },
   proxy: { visible: false, pid: null },
@@ -482,6 +483,7 @@ export function projMenuAct(act, pid) {
   }
   if (act === "vcslog") { modals.vcslog.pid = pid; modals.vcslog.visible = true; return; }
   if (act === "vcsstatus") { modals.vcsstatus.pid = pid; modals.vcsstatus.visible = true; return; }
+  if (act === "patchimport") { modals.patchimport.pid = pid; modals.patchimport.visible = true; return; }
   if (act === "term") return newTermSession?.(pid);
   if (act === "del") {
     confirmBox(`确定删除项目 "${pid}" ？项目下全部服务配置将一并删除（运行中服务会被拒绝，日志保留）。`, async () => {

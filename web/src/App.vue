@@ -87,6 +87,7 @@
     <VcsLogModal />
     <VcsStatusModal />
     <VcsDiffModal />
+    <PatchImportModal />
     <IgnoreModal />
     <ProxyModal />
     </div>
@@ -135,6 +136,7 @@ import UpgradeModal from "./components/modals/UpgradeModal.vue";
 import VcsLogModal from "./components/modals/VcsLogModal.vue";
 import VcsStatusModal from "./components/modals/VcsStatusModal.vue";
 import VcsDiffModal from "./components/modals/VcsDiffModal.vue";
+import PatchImportModal from "./components/modals/PatchImportModal.vue";
 import IgnoreModal from "./components/modals/IgnoreModal.vue";
 import ProxyModal from "./components/modals/ProxyModal.vue";
 

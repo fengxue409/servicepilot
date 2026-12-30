@@ -123,6 +123,35 @@ export function installMock() {
               "+.card i { font-style: italic; }",
               "",
             ].join("\n");
+          case "vcs_patch_load":
+            return {
+              zip_path: args.zipPath || "D:/apps/demo/patch.zip",
+              rejected: [["../escape.txt", "路径不合法（含 .. / 盘符 / 空段），已拒绝"]],
+              files: [
+                { path: "src/main.rs", wc_hash: "abcd1234", status: "changed", binary: false, conflict: true, wc_exists: true, patch_size: 120, wc_size: 100,
+                  ins_count: 2, del_count: 1, warning: null,
+                  lines: [
+                    { kind: "ctx", text: "fn main() {", old_no: 1, new_no: 1, group: 0 },
+                    { kind: "del", text: "    let a = 1;", old_no: 2, new_no: null, group: 1 },
+                    { kind: "ins", text: "    let a = 1; // 初始化", old_no: null, new_no: 2, group: 1 },
+                    { kind: "ins", text: "    let b = 2;", old_no: null, new_no: 3, group: 1 },
+                    { kind: "ctx", text: "    run();", old_no: 3, new_no: 4, group: 1 },
+                  ] },
+                { path: "assets/logo.png", wc_hash: "0011ff22", status: "binary", binary: true, conflict: false, wc_exists: true, patch_size: 2048, wc_size: 1024, ins_count: 0, del_count: 0, lines: [], warning: null },
+                { path: "docs/new.md", wc_hash: "", status: "new", binary: false, conflict: false, wc_exists: false, patch_size: 50, wc_size: 0, ins_count: 3, del_count: 0, warning: null,
+                  lines: ["# 新文档", "", "内容行"].map((t, i) => ({ kind: "ins", text: t, old_no: null, new_no: i + 1, group: 1 })) },
+                { path: "README.md", wc_hash: "deadbeef", status: "same", binary: false, conflict: false, wc_exists: true, patch_size: 10, wc_size: 10, ins_count: 0, del_count: 0, lines: [], warning: null },
+              ],
+            };
+          case "vcs_patch_apply": {
+            const sels = args.selections || [];
+            return {
+              files: sels.map((s, i) => ({ path: s.path, action: i === 1 ? "failed" : "applied", detail: `mock：已按所选 ${s.lines?.length || "全部"} 个变更导入`, applied_lines: s.lines?.length || 0 })),
+              applied: sels.length - 1,
+              skipped: 0,
+              failed: sels.length ? 1 : 0,
+            };
+          }
           case "list_ports": return PORTS;
           case "update_staged": return null;
           case "check_update": return { has_update: false, latest: "1.0.17", current: "1.0.18-dev", notes: "" };

@@ -114,6 +114,7 @@ function projMenu(e, pid) {
       { sep: true },
       { key: "vcslog", ico: "⎇", label: "提交历史", disabled: !bound },
       { key: "vcsstatus", ico: "❑", label: "待提交变更", disabled: !bound },
+      { key: "patchimport", ico: "⤓", label: "导入补丁包", disabled: !bound },
       { sep: true },
       { key: "del", ico: "✕", label: "删除项目", danger: true },
     ],
