@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, LengthLimitError};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN};
 use hyper::{HeaderMap, Request, Response, StatusCode};
@@ -129,13 +129,21 @@ pub fn validate_listener(l: &ProxyListener) -> Result<(), String> {
     {
         return Err(format!("监听地址非法: {}", l.listen_host));
     }
+    let mut seen_rules: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for r in &l.rules {
         if !r.prefix.starts_with('/') {
             return Err(format!("匹配前缀必须以 / 开头: \"{}\"", r.prefix));
         }
-        match r.match_type.as_str() {
-            "" | "prefix" | "exact" => {}
+        let mt = match r.match_type.as_str() {
+            "" | "prefix" => "prefix",
+            "exact" => "exact",
             other => return Err(format!("未知匹配模式: \"{other}\"")),
+        };
+        if !seen_rules.insert((r.prefix.clone(), mt.to_string())) {
+            return Err(format!("规则重复：{} 模式下的 \"{}\" 已存在", if mt == "exact" { "精确" } else { "前缀" }, r.prefix));
+        }
+        if !r.rewrite_prefix.trim().is_empty() && !r.rewrite_prefix.trim().starts_with('/') {
+            return Err(format!("规则 {} 的改写前缀必须以 / 开头: \"{}\"", r.prefix, r.rewrite_prefix));
         }
         if r.kind == "file" {
             let p = r.file_path.trim();
@@ -146,7 +154,8 @@ pub fn validate_listener(l: &ProxyListener) -> Result<(), String> {
                 return Err(format!("本地文件不存在: {p}"));
             }
         } else if r.kind == "proxy" || r.kind.is_empty() {
-            check_target(&r.target)?;
+            let (host, port) = check_target(&r.target)?;
+            check_self_port(host, port, l.listen_port, &r.target)?;
         } else {
             return Err(format!("未知规则类型: \"{}\"", r.kind));
         }
@@ -157,17 +166,7 @@ pub fn validate_listener(l: &ProxyListener) -> Result<(), String> {
         }
         let (host, port) = check_target(&l.fallback.target)?;
         // 回环检测：兜底目标解析到本机且端口等于监听端口 → 保存后必然死循环
-        let self_port = l.listen_port;
-        if let Ok(addrs) = format!("{}:{}", host, port).to_socket_addrs() {
-            for a in addrs {
-                if a.ip().is_loopback() && port == self_port {
-                    return Err(format!(
-                        "兜底目标 {} 解析到本机且端口与监听端口 {} 相同，将造成代理回环；请填写原站真实 IP",
-                        l.fallback.target, self_port
-                    ));
-                }
-            }
-        }
+        check_self_port(host, port, l.listen_port, &l.fallback.target)?;
         if !l.domain_hint.trim().is_empty()
             && l.fallback.target.contains(&l.domain_hint.trim().to_string())
         {
@@ -212,6 +211,21 @@ fn check_target(target: &str) -> Result<(String, u16), String> {
     }
     let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
     Ok((host, port))
+}
+
+/// 目标解析到本机且端口等于监听端口时必然回环，保存前直接拒绝
+fn check_self_port(host: String, port: u16, self_port: u16, target: &str) -> Result<(), String> {
+    if port != self_port {
+        return Ok(());
+    }
+    if let Ok(addrs) = format!("{host}:{port}").to_socket_addrs() {
+        if addrs.into_iter().any(|a| a.ip().is_loopback()) {
+            return Err(format!(
+                "目标 {target} 解析到本机且端口与监听端口 {self_port} 相同，将造成代理回环；请填写上游真实地址"
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------- 请求历史 ----------------
@@ -676,14 +690,21 @@ async fn serve_local_file(
     Ok(resp)
 }
 
-/// 前缀重写：rewrite_prefix 非空 → 前缀替换；否则 strip_prefix → 剥离
+/// 前缀重写：rewrite_prefix 非空 → 前缀替换；否则 strip_prefix → 剥离。
+/// 剥离后统一补齐前导 /（前缀以 / 结尾或 prefix="/" 时余下部分不带斜杠）
 fn rewritten_path(path: &str, r: &ProxyRule) -> String {
-    let rest = &path[r.prefix.len()..];
-    let rest = if rest.is_empty() { "/" } else { rest };
+    let rest = path.strip_prefix(r.prefix.as_str()).unwrap_or(path);
+    let rest = if rest.is_empty() {
+        "/".to_string()
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    };
     if !r.rewrite_prefix.trim().is_empty() {
         return format!("{}{}", r.rewrite_prefix.trim().trim_end_matches('/'), rest);
     }
-    if r.strip_prefix { rest.to_string() } else { path.to_string() }
+    if r.strip_prefix { rest } else { path.to_string() }
 }
 
 /// 目标地址（可带基础路径）+ 转发路径拼上游 URL
@@ -815,20 +836,24 @@ async fn forward(mut req: Request<Incoming>, ctx: ConnCtx) -> Result<Response<Re
     let bytes = if is_upgrade {
         Bytes::new()
     } else {
-        match body.collect().await {
+        // 读取阶段即施加 64MB 上限，避免超大请求体先整块进内存再拒绝
+        match Limited::new(body, MAX_BODY).collect().await {
             Ok(b) => b.to_bytes(),
+            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                record(&ctx, method.as_str(), &full_path, 413, &start, &hit_label, &url, "请求体超限");
+                return Ok(local_response(StatusCode::PAYLOAD_TOO_LARGE, "ServicePilot: 请求体超过 64MB 上限"));
+            }
             Err(e) => {
                 record(&ctx, method.as_str(), &full_path, 502, &start, &hit_label, &url, &format!("读取请求体失败: {e}"));
                 return Ok(local_response(StatusCode::BAD_GATEWAY, "ServicePilot: 读取请求体失败"));
             }
         }
     };
-    if bytes.len() > MAX_BODY {
-        record(&ctx, method.as_str(), &full_path, 413, &start, &hit_label, &url, "请求体超限");
-        return Ok(local_response(StatusCode::PAYLOAD_TOO_LARGE, "ServicePilot: 请求体超过 64MB 上限"));
-    }
     let mut headers = filter_request_headers(&parts.headers);
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    headers.insert(
+        "x-forwarded-proto",
+        HeaderValue::from_static(if l.tls_mode.is_empty() || l.tls_mode == "off" { "http" } else { "https" }),
+    );
     // 升级请求：恢复被 hop-by-hop 过滤掉的 Upgrade 语义头
     if is_upgrade {
         headers.insert("connection", HeaderValue::from_static("Upgrade"));
@@ -1159,6 +1184,38 @@ mod tests {
         l.rules[0].prefix = "/vmock".into();
         l.rules[0].target = "ftp://x".into();
         assert!(validate_listener(&l).is_err(), "目标仅允许 http/https");
+    }
+
+    #[test]
+    fn rewritten_path_keeps_leading_slash() {
+        let r = |prefix: &str, strip: bool, rw: &str| ProxyRule {
+            prefix: prefix.into(),
+            strip_prefix: strip,
+            rewrite_prefix: rw.into(),
+            ..Default::default()
+        };
+        assert_eq!(rewritten_path("/foo/bar", &r("/", true, "")), "/foo/bar");
+        assert_eq!(rewritten_path("/api/x", &r("/api/", true, "")), "/x");
+        assert_eq!(rewritten_path("/api/x", &r("/api", true, "/v2")), "/v2/x");
+        assert_eq!(rewritten_path("/api", &r("/api", true, "/v2")), "/v2/");
+        assert_eq!(rewritten_path("/api/x", &r("/api", false, "")), "/api/x");
+    }
+
+    #[test]
+    fn validate_rejects_bad_rewrite_duplicate_and_rule_loop() {
+        let mut l = listener_cfg(
+            47201,
+            vec![ProxyRule { prefix: "/a".into(), target: "http://127.0.0.1:1".into(), strip_prefix: true, rewrite_prefix: "api".into(), ..Default::default() }],
+            ProxyFallback { mode: "reject404".into(), target: String::new() },
+        );
+        assert!(validate_listener(&l).is_err(), "改写前缀必须以 / 开头");
+        l.rules[0].rewrite_prefix = "/api".into();
+        assert!(validate_listener(&l).is_ok());
+        l.rules.push(ProxyRule { prefix: "/a".into(), target: "http://127.0.0.1:2".into(), ..Default::default() });
+        assert!(validate_listener(&l).is_err(), "同前缀同模式规则重复必须拒绝");
+        l.rules.pop();
+        l.rules[0].target = "http://127.0.0.1:47201".into();
+        assert!(validate_listener(&l).is_err(), "规则目标自指同端口必须判回环");
     }
 
     // ---------------- P2/P3 端到端 ----------------

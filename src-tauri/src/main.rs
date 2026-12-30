@@ -660,7 +660,12 @@ fn delete_project(state: tauri::State<AppState>, id: String) -> Result<(), Strin
     if let Some(pos) = store.data.projects.iter().position(|p| p.id == id) {
         store.data.projects.remove(pos);
     }
-    store.save()
+    store.save()?;
+    drop(store);
+    // 删除项目必须同步引擎快照，否则监听器会继续占用端口直到重启
+    state.proxy.apply(proxy_snapshot(&state.store.lock().unwrap()));
+    state.proxy.history_clear(&id);
+    Ok(())
 }
 
 /// 编辑项目（名称/备注/ID）。ID 变更时要求项目内无运行中服务（与删除一致），
@@ -742,6 +747,8 @@ fn clone_project(state: tauri::State<AppState>, id: String, new_id: Option<Strin
     let mut np = src.clone();
     np.id = new_id.clone();
     np.name = format!("{} 副本", src.name);
+    // 监听器 id/端口全局唯一，克隆项目不复制代理配置（否则会与原项目抢端口）
+    np.proxy_listeners.clear();
     store.data.projects.push(np);
     store.save()?;
     Ok(new_id)
@@ -1882,7 +1889,9 @@ fn main() {
             proxy_history_clear,
             proxy_ca_info,
             proxy_ca_open_dir,
-            proxy_replay
+            proxy_replay,
+            proxy_export_config,
+            proxy_import_config,
         ])
         .build(tauri::generate_context!())
         .expect("ServicePilot 管理台运行失败")
@@ -2323,7 +2332,10 @@ fn proxy_listener_toggle(state: tauri::State<AppState>, proj: String, id: String
     let project = store.find_project_mut(&proj).ok_or_else(|| format!("项目不存在: {proj}"))?;
     let slot = project.proxy_listeners.iter_mut().find(|l| l.id == id).ok_or_else(|| format!("监听器不存在: {id}"))?;
     slot.enabled = enabled;
-    servicepilot::proxy::validate_listener(slot)?;
+    // 仅启用时校验：停用不应被历史遗留的非法配置（如文件已删）挡住
+    if enabled {
+        servicepilot::proxy::validate_listener(slot)?;
+    }
     store.save()?;
     drop(store);
     state.proxy.apply(proxy_snapshot(&state.store.lock().unwrap()));
@@ -2378,6 +2390,87 @@ fn proxy_ca_open_dir(state: tauri::State<AppState>) {
 #[tauri::command]
 fn proxy_replay(state: tauri::State<AppState>, port: u16, path: String) -> Result<(u16, u64), String> {
     state.proxy.replay(port, &path)
+}
+
+/// 导出项目反向代理配置到「桌面\ServicePilot导出\<项目>-反向代理-<时间戳>.json」，返回落盘路径
+#[tauri::command]
+fn proxy_export_config(state: tauri::State<AppState>, proj: String) -> Result<String, String> {
+    let store = state.store.lock().unwrap();
+    let p = store.find_project(&proj).ok_or_else(|| format!("项目不存在: {proj}"))?;
+    let doc = serde_json::json!({ "version": 1, "project": proj, "listeners": p.proxy_listeners });
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    drop(store);
+    let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+    let dir = std::path::PathBuf::from(base).join("Desktop").join("ServicePilot导出");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+    let path = dir.join(format!("{}-反向代理-{}.json", proj, chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::write(&path, text).map_err(|e| format!("写入导出文件失败: {e}"))?;
+    Ok(path.display().to_string())
+}
+
+#[derive(Serialize)]
+struct ProxyImportResult {
+    imported: usize,
+    skipped: Vec<String>,
+}
+
+/// 导入监听器配置（兼容导出文件与纯数组）：逐条校验、跳过端口冲突/非法项，
+/// 导入后默认停用（避免直接占用端口），由用户确认后再启用
+#[tauri::command]
+fn proxy_import_config(
+    state: tauri::State<AppState>,
+    proj: String,
+    json: String,
+) -> Result<ProxyImportResult, String> {
+    let val: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("配置文件不是合法 JSON: {e}"))?;
+    let arr = match &val {
+        serde_json::Value::Array(a) => a.clone(),
+        serde_json::Value::Object(o) => o
+            .get("listeners")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .ok_or_else(|| "配置缺少 listeners 数组".to_string())?,
+        _ => return Err("配置格式不支持（需监听器数组或含 listeners 的对象）".into()),
+    };
+    let mut store = state.store.lock().unwrap();
+    let mut used_ports: std::collections::HashSet<u16> = store
+        .data
+        .projects
+        .iter()
+        .flat_map(|p| p.proxy_listeners.iter().map(|l| l.listen_port))
+        .collect();
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S%3f");
+    let mut to_add = Vec::new();
+    let mut skipped = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let mut l: servicepilot::proxy::ProxyListener = match serde_json::from_value(item.clone()) {
+            Ok(l) => l,
+            Err(e) => {
+                skipped.push(format!("第 {} 条: 字段格式错误（{e}）", i + 1));
+                continue;
+            }
+        };
+        l.enabled = false;
+        l.id = format!("pl-{stamp}-{i}");
+        if used_ports.contains(&l.listen_port) {
+            skipped.push(format!("第 {} 条（端口 {}）: 端口已被现有监听器占用", i + 1, l.listen_port));
+            continue;
+        }
+        match servicepilot::proxy::validate_listener(&l) {
+            Ok(()) => {
+                used_ports.insert(l.listen_port);
+                to_add.push(l);
+            }
+            Err(e) => skipped.push(format!("第 {} 条（端口 {}）: {e}", i + 1, l.listen_port)),
+        }
+    }
+    let imported = to_add.len();
+    let project = store.find_project_mut(&proj).ok_or_else(|| format!("项目不存在: {proj}"))?;
+    project.proxy_listeners.extend(to_add);
+    store.save()?;
+    drop(store);
+    state.proxy.apply(proxy_snapshot(&state.store.lock().unwrap()));
+    Ok(ProxyImportResult { imported, skipped })
 }
 
 /// 系统托盘：左键显示主窗口，右键菜单（打开主界面 / 退出应用）
