@@ -1,6 +1,6 @@
 <template>
   <span class="suggest-wrap">
-    <a-input :model-value="modelValue" :placeholder="placeholder" :size="size"
+    <a-input :model-value="modelValue" :placeholder="placeholder" :size="size" :disabled="disabled"
              :style="{ width: width }"
              @input="onInput" @focus="onFocus" @blur="onBlur" @keydown="onKey" />
     <div v-if="items.length" class="suggest-drop">
@@ -22,6 +22,7 @@ const props = defineProps({
   candidates: { type: Function, required: true }, // () => [{text, label}]
   width: { type: String, default: "100%" },
   size: { type: String, default: "small" },
+  disabled: { type: Boolean, default: false },
 });
 const emit = defineEmits(["update:modelValue"]);
 
@@ -41,6 +42,7 @@ function update(query) {
   idx.value = -1;
 }
 function onFocus() {
+  if (props.disabled) return;
   update();
 }
 function onInput(v) {

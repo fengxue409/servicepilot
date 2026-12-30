@@ -4,7 +4,7 @@
     <div v-for="p in store.projects" :key="p.id" class="proj-group">
       <div
         class="proj-head"
-        :class="{ active: store.view === 'project' && store.projectHome === p.id, dragging: drag.kind === 'proj' && drag.key === p.id }"
+        :class="{ active: (store.view === 'project' || store.view === 'proxy') && store.projectHome === p.id, dragging: drag.kind === 'proj' && drag.key === p.id }"
         draggable="true"
         @click="openProjectTab(p.id)"
         @contextmenu.prevent="projMenu($event, p.id)"
@@ -111,6 +111,7 @@ function projMenu(e, pid) {
       { key: "clone", ico: "⧉", label: "克隆项目" },
       { key: "edit", ico: "✎", label: "编辑项目" },
       { key: "term", ico: "⌨", label: "打开终端", disabled: !bound },
+      { key: "proxy", ico: "⇄", label: "反向代理" },
       { sep: true },
       { key: "vcslog", ico: "⎇", label: "提交历史", disabled: !bound },
       { key: "vcsstatus", ico: "❑", label: "待提交变更", disabled: !bound },

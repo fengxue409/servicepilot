@@ -27,7 +27,7 @@ export const store = reactive({
   settings: null,
   version: "",
 
-  // 标签页注册：{id, kind:"service"|"project"|"term", key?, pid?, sid?}
+  // 标签页注册：{id, kind:"service"|"project"|"term"|"proxy", key?, pid?, sid?}
   tabs: [],
   activeTabId: null,
   // 活动标签镜像（侧栏高亮 / 快捷键消费）
@@ -65,7 +65,6 @@ export const modals = reactive({
   patchimport: { visible: false, pid: null },
   settings: { visible: false, enlarged: false },
   ignore: { visible: false, proj: null, file: "", content: "" },
-  proxy: { visible: false, pid: null },
 });
 
 export function toast(text, isErr) {
@@ -164,6 +163,10 @@ export function tabTitle(tab) {
     return p ? `${p.name} (${tab.pid})` : tab.pid;
   }
   if (tab.kind === "term") return tab.title || "终端";
+  if (tab.kind === "proxy") {
+    const p = store.projects.find((x) => x.id === tab.pid);
+    return `${p ? p.name : tab.pid} · 反向代理`;
+  }
   return "终端";
 }
 
@@ -176,6 +179,10 @@ export function activateTab(tab) {
     store.projectHome = null;
   } else if (tab.kind === "project") {
     store.view = "project";
+    store.selected = null;
+    store.projectHome = tab.pid;
+  } else if (tab.kind === "proxy") {
+    store.view = "proxy";
     store.selected = null;
     store.projectHome = tab.pid;
   } else {
@@ -213,6 +220,17 @@ export function openProjectTab(pid) {
       id, kind: "project", pid,
       svcLogs: new Map(), // key -> log buffer（组件渲染 + store 轮询共用）
     });
+    store.tabs.push(t);
+  }
+  activateTab(t);
+}
+
+// 反向代理标签：一个项目一个标签页
+export function openProxyTab(pid) {
+  const id = "proxy:" + pid;
+  let t = tabById(id);
+  if (!t) {
+    t = reactive({ id, kind: "proxy", pid });
     store.tabs.push(t);
   }
   activateTab(t);
@@ -256,6 +274,7 @@ function closeStaleTabs() {
   for (const t of [...store.tabs]) {
     if (t.kind === "service" && !store.rows.some((r) => `${r.proj_id}/${r.id}` === t.key)) closeTab(t);
     else if (t.kind === "project" && !store.projects.some((p) => p.id === t.pid)) closeTab(t);
+    else if (t.kind === "proxy" && !store.projects.some((p) => p.id === t.pid)) closeTab(t);
   }
 }
 
@@ -485,6 +504,7 @@ export function projMenuAct(act, pid) {
   if (act === "vcsstatus") { modals.vcsstatus.pid = pid; modals.vcsstatus.visible = true; return; }
   if (act === "patchimport") { modals.patchimport.pid = pid; modals.patchimport.visible = true; return; }
   if (act === "term") return newTermSession?.(pid);
+  if (act === "proxy") return openProxyTab(pid);
   if (act === "del") {
     confirmBox(`确定删除项目 "${pid}" ？项目下全部服务配置将一并删除（运行中服务会被拒绝，日志保留）。`, async () => {
       try {

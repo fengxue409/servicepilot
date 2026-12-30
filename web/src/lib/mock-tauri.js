@@ -51,7 +51,7 @@ const PORTS = [
   { port: 5173, pid: 9420, name: "node.exe" },
 ];
 
-// 反向代理 mock：让预览能打开代理弹窗、验证列表/编辑视图布局（打包产物不经过此分支）
+// 反向代理 mock：让预览能打开代理标签页、验证列表/编辑视图布局（打包产物不经过此分支）
 const PROXY_LISTENERS = [
   {
     proj_id: "frontend", id: "px-1", enabled: true, running: true, error: null,
@@ -156,7 +156,7 @@ export function installMock() {
           case "update_staged": return null;
           case "check_update": return { has_update: false, latest: "1.0.17", current: "1.0.18-dev", notes: "" };
           case "svc_start": case "svc_stop": case "svc_restart": return "mock 完成";
-          // 反向代理命令 mock（数据形状与 ProxyModal 的消费契约一致）
+          // 反向代理命令 mock（数据形状与 ProxyPage 的消费契约一致）
           case "proxy_listeners": {
             const ls = PROXY_LISTENERS.filter((l) => l.proj_id === args.proj).map(({ proj_id, ...l }) => l);
             const hist = PROXY_HISTORY.filter((h) => h.proj_id === args.proj).map(({ proj_id, ...h }) => h);
@@ -168,17 +168,17 @@ export function installMock() {
             const row = { ...listener, proj_id: proj, id: origId || listener.id || `px-${Date.now()}`, running: false, error: null };
             if (idx >= 0) PROXY_LISTENERS[idx] = { ...PROXY_LISTENERS[idx], ...row };
             else PROXY_LISTENERS.push(row);
-            return null;
+            return PROXY_LISTENERS.filter((l) => l.proj_id === proj).map(({ proj_id, ...l }) => l);
           }
           case "proxy_listener_toggle": {
             const l = PROXY_LISTENERS.find((x) => x.proj_id === args.proj && x.id === args.id);
             if (l) l.enabled = args.enabled;
-            return null;
+            return PROXY_LISTENERS.filter((x) => x.proj_id === args.proj).map(({ proj_id, ...x }) => x);
           }
           case "proxy_listener_delete": {
             const i = PROXY_LISTENERS.findIndex((x) => x.proj_id === args.proj && x.id === args.id);
             if (i >= 0) PROXY_LISTENERS.splice(i, 1);
-            return null;
+            return PROXY_LISTENERS.filter((x) => x.proj_id === args.proj).map(({ proj_id, ...x }) => x);
           }
           case "proxy_history_clear": {
             const i = PROXY_HISTORY.findIndex((h) => h.proj_id === args.proj);
@@ -187,8 +187,10 @@ export function installMock() {
           }
           case "proxy_replay": return [200, 37];
           case "proxy_test_connect": return [200, 88];
-          case "proxy_ca_info": return { path: "C:\\Users\\demo\\AppData\\Roaming\\servicepilot\\ca\\rootCA.pem" };
+          case "proxy_ca_info": return { path: "C:\\Users\\demo\\AppData\\Roaming\\servicepilot\\proxy-ca\\ca.cert.pem", exists: true };
           case "proxy_ca_open_dir": return null;
+          case "proxy_export_config": return `C:\\Users\\demo\\Desktop\\ServicePilot导出\\${args.proj}-反向代理-20261230-153000.json`;
+          case "proxy_import_config": return { imported: 0, skipped: ["第 1 条（端口 30003）: 端口已被现有监听器占用"] };
           // 终端最小 mock：让预览能打开终端标签页、验证面板布局（打包产物不经过此分支）
           case "term_create":
             globalThis.__spTermElevated = false;

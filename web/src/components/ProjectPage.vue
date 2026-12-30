@@ -6,8 +6,8 @@
         <span v-if="vcsInfo?.vcs" class="vcs-badge">{{ vcsInfo.vcs.toUpperCase() }}</span>
         <span class="ph-ws" :title="wsFull">{{ wsText }}</span>
         <span class="ph-spacer"></span>
-        <a-button size="small" @click="modals.proxy.pid = tab.pid; modals.proxy.visible = true"
-                  title="项目反向代理：本地端口监听、前缀匹配转发与兜底直通">⇄ 反向代理</a-button>
+        <a-button size="small" @click="openProxyTab(tab.pid)"
+                  title="在标签页中打开项目反向代理：本地端口监听、前缀匹配转发与兜底直通">⇄ 反向代理</a-button>
         <a-button size="small" @click="openTerm" title="在项目工作空间目录打开终端"><SpIcon name="terminal" :size="12" /> 项目终端</a-button>
 
         <!-- 服务状态条：一眼总览运行情况，点击直达服务页 -->
@@ -190,7 +190,7 @@ import { invoke } from "../lib/ipc.js";
 import SpIcon from "./SpIcon.vue";
 import {
   store, modals, openCtxMenu, toast, confirmBox, doAction, refresh,
-  stateText, stateClsOf, rowBusy, loadPhSvcTail, makeLogBuf, commitLog, openServiceTab,
+  stateText, stateClsOf, rowBusy, loadPhSvcTail, makeLogBuf, commitLog, openServiceTab, openProxyTab,
 } from "../stores/store.js";
 import { clearLogView } from "../lib/logbuffer.js";
 import { chgActCls } from "../lib/format.js";

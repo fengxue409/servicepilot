@@ -23,7 +23,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { store, tabTitle, activateTab, closeTab, openCtxMenu } from "../stores/store.js";
 import SpIcon from "./SpIcon.vue";
 
-const icoOf = { service: "layers", project: "folder", term: "terminal" };
+const icoOf = { service: "layers", project: "folder", term: "terminal", proxy: "shuffle" };
 const title = tabTitle;
 
 function onTabClick(e, t) {

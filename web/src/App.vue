@@ -70,6 +70,7 @@
         <!-- 每个标签页一份持久组件实例，切换只切 v-show（状态/滚动/输入全保留） -->
         <ServicePage v-for="t in serviceTabs" :key="t.id" :tab="t" v-show="store.activeTabId === t.id" />
         <ProjectPage v-for="t in projectTabs" :key="t.id" :tab="t" v-show="store.activeTabId === t.id" />
+        <ProxyPage v-for="t in proxyTabs" :key="t.id" :tab="t" v-show="store.activeTabId === t.id" />
         <TermPanel :visible="view === 'term'" v-show="view === 'term'" />
 
         <!-- 卡片放大遮罩 -->
@@ -89,7 +90,6 @@
     <VcsDiffModal />
     <PatchImportModal />
     <IgnoreModal />
-    <ProxyModal />
     </div>
     <!-- 8 向边缘缩放：走 Tauri 原生拖拽，避免 JS 计算尺寸带来的抖动 -->
     <div
@@ -128,6 +128,7 @@ document.addEventListener("contextmenu", (e) => {
 }, false);
 import ServicePage from "./components/ServicePage.vue";
 import ProjectPage from "./components/ProjectPage.vue";
+import ProxyPage from "./components/ProxyPage.vue";
 import TermPanel from "./components/TermPanel.vue";
 import ProjectModal from "./components/modals/ProjectModal.vue";
 import ServiceModal from "./components/modals/ServiceModal.vue";
@@ -138,10 +139,10 @@ import VcsStatusModal from "./components/modals/VcsStatusModal.vue";
 import VcsDiffModal from "./components/modals/VcsDiffModal.vue";
 import PatchImportModal from "./components/modals/PatchImportModal.vue";
 import IgnoreModal from "./components/modals/IgnoreModal.vue";
-import ProxyModal from "./components/modals/ProxyModal.vue";
 
 const serviceTabs = computed(() => store.tabs.filter((t) => t.kind === "service"));
 const projectTabs = computed(() => store.tabs.filter((t) => t.kind === "project"));
+const proxyTabs = computed(() => store.tabs.filter((t) => t.kind === "proxy"));
 
 // 窄屏侧栏抽屉：仅 <=900px 生效，点击项目/服务行后自动收起
 const sideOpen = ref(false);
