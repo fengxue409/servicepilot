@@ -121,16 +121,33 @@
         <div class="set-row">
           <div class="set-info">
             <div class="set-name">更新源</div>
-            <div class="set-desc">自动模式按序探测官方 GitHub 与代理镜像，首个可用者胜出；手动指定后固定使用该源</div>
+            <div class="set-desc">自动模式按序探测自定义镜像（已配置时）、官方 GitHub 与代理镜像，首个可用者胜出；手动指定后固定使用该源</div>
           </div>
           <a-select :model-value="s.update_source || 'auto'" style="width: 200px"
                     @change="(v) => save({ update_source: v })">
             <a-option value="auto">自动（寻找可用源）</a-option>
             <a-option value="official">官方 GitHub</a-option>
             <a-option value="gh-proxy.com">代理 gh-proxy.com</a-option>
-            <a-option value="ghproxy.net">代理 ghproxy.net</a-option>
-            <a-option value="ghfast.top">代理 ghfast.top</a-option>
+            <a-option value="custom">自定义镜像…</a-option>
           </a-select>
+        </div>
+        <div v-if="(s.update_source || 'auto') === 'custom'" class="set-row col">
+          <div class="set-info">
+            <div class="set-name">自定义镜像地址</div>
+            <div class="set-desc">填任意 gh-proxy 类加速服务的前缀地址（如自部署 gh-proxy、moeyy 等），API 与安装包下载都会经它中转</div>
+          </div>
+          <div class="gitbash-ops">
+            <a-input v-model="mirrorInput" size="small" spellcheck="false" placeholder="https://your-mirror.example.com/"
+                     style="flex: 1" @change="onMirrorChange" />
+          </div>
+          <div class="gitbash-state" :class="mirrorCls">{{ mirrorStatus }}</div>
+        </div>
+        <div class="set-row">
+          <div class="set-info">
+            <div class="set-name">新版本下次启动自动生效</div>
+            <div class="set-desc">新版本下载就绪后：开启 = 下次启动自动替换并重启；关闭 = 只在左下角提示，由你手动点击替换。下载过程两种模式都一样自动</div>
+          </div>
+          <a-switch :model-value="s.update_auto_apply !== false" @change="(v) => save({ update_auto_apply: v })" />
         </div>
         <div class="set-row">
           <div class="set-info">
@@ -296,6 +313,9 @@ const repoUrl = ref("");
 async function loadState() {
   gitBash.value = s.value.git_bash_path || "";
   syncTermPaths();
+  mirrorInput.value = s.value.update_custom_mirror || "";
+  mirrorStatus.value = mirrorInput.value ? `当前镜像：${mirrorInput.value}` : "未配置";
+  mirrorCls.value = mirrorInput.value ? "ok" : "warn";
   try {
     repoUrl.value = await invoke("repo_url");
   } catch (_) {
@@ -310,6 +330,26 @@ async function openRepo() {
     await invoke("open_repo_url");
   } catch (err) {
     toast(`打开仓库页面失败：${err}`, true);
+  }
+}
+
+// ---------------- 自定义镜像前缀（后端 norm_mirror 做最终归一，这里只做即时回显） ----------------
+const mirrorInput = ref("");
+const mirrorStatus = ref("");
+const mirrorCls = ref("");
+function normMirrorClient(v) {
+  let t = String(v || "").trim().replace(/^"+|"+$/g, "");
+  if (!t) return "";
+  if (!/^https?:\/\//i.test(t)) t = "https://" + t;
+  return t.endsWith("/") ? t : t + "/";
+}
+async function onMirrorChange() {
+  const norm = normMirrorClient(mirrorInput.value);
+  mirrorInput.value = norm;
+  const ok = await save({ update_custom_mirror: norm });
+  if (ok) {
+    mirrorStatus.value = norm ? `镜像已保存：${norm}` : "已清除：自动模式只探测内置源";
+    mirrorCls.value = norm ? "ok" : "warn";
   }
 }
 

@@ -19,8 +19,12 @@ pub struct Settings {
     pub theme: String,
     /// 日志字号（px）：主日志面板与首页日志卡共用，前端按钮调节
     pub log_font_size: u32,
-    /// 更新源：auto（按序探测官方/代理源取首个可用）| official | gh-proxy.com | ghproxy.net | ghfast.top
+    /// 更新源：auto（按序探测官方/代理/自定义镜像取首个可用）| official | gh-proxy.com | custom
     pub update_source: String,
+    /// 自定义镜像前缀（update_source=custom 或 auto 探测列表最前时使用），如 https://gh-proxy.com/
+    pub update_custom_mirror: String,
+    /// 暂存目录里有比当前新的版本时，下次启动自动替换生效（false = 只提示，等用户手动点）
+    pub update_auto_apply: bool,
     /// 默认终端类型：cmd | powershell | bash | sh（项目终端与会话新建的默认项）
     pub term_default_kind: String,
     /// Git Bash 可执行文件路径（bash.exe）；空 = 自动检测，手动填写优先于自动检测
@@ -106,6 +110,8 @@ impl Default for Settings {
             theme: "dark".into(),
             log_font_size: LOG_FONT_DEFAULT,
             update_source: "auto".into(),
+            update_custom_mirror: String::new(),
+            update_auto_apply: true,
             term_default_kind: term_kind_default().into(),
             git_bash_path: String::new(),
             term_paths: Vec::new(),

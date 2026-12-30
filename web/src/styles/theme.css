@@ -801,6 +801,33 @@ body {
 .chg-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .commit-file .chg-act { flex: none; }
 .commit-file.chg-dir { font-weight: 600; cursor: pointer; }
+/* 可点击的变更文件行：查看差异 */
+.commit-file.clickable { cursor: pointer; border-radius: var(--sp-radius-sm); }
+.commit-file.clickable:hover { background: var(--sp-bg-hover); }
+.commit-file.clickable:hover .chg-path { color: var(--sp-accent); text-decoration: underline; text-underline-offset: 2px; }
+
+/* 文件差异弹窗 */
+.vcs-diff-meta {
+  display: flex; align-items: center; gap: 8px; margin-top: 8px;
+  font-size: var(--sp-text-sm); color: var(--sp-ink-2);
+}
+.vcs-diff-scope { color: var(--sp-ink-3); font-size: var(--sp-text-xs); }
+.vcs-diff-body {
+  max-height: 480px; overflow: auto; margin-top: 8px;
+  background: var(--term-bg); color: var(--term-fg);
+  border: 1px solid var(--sp-hairline); border-radius: var(--sp-radius-md);
+  padding: 8px 0;
+}
+.diff-pre {
+  margin: 0; font-family: var(--sp-font-mono); font-size: var(--sp-text-xs);
+  line-height: 1.55; font-variant-ligatures: none;
+}
+.diff-pre span { display: block; padding: 0 12px; white-space: pre-wrap; word-break: break-all; }
+.diff-pre .diff-add { color: var(--sp-run); background: color-mix(in srgb, var(--sp-run) 12%, transparent); }
+.diff-pre .diff-del { color: var(--sp-halt); background: color-mix(in srgb, var(--sp-halt) 12%, transparent); }
+.diff-pre .diff-hunk { color: var(--sp-wait); background: var(--sp-inset); }
+.diff-pre .diff-meta { color: var(--sp-ink-3); }
+.diff-err { color: var(--sp-halt); }
 .ph-chk { accent-color: var(--sp-accent); }
 
 /* 端口行 */

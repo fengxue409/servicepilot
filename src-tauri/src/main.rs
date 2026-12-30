@@ -1297,6 +1297,7 @@ fn set_settings(
     s.term_default_kind = settings::norm_term_kind(&s.term_default_kind);
     s.term_paths = settings::norm_term_paths(&s.term_paths);
     s.update_source = updater::norm_source(&s.update_source);
+    s.update_custom_mirror = updater::norm_mirror(&s.update_custom_mirror);
     // Git Bash 手动路径：空白即清空（回到自动检测）。前端已先校验，此处只做归一，
     // 不因路径当前无效而拒绝保存（用户可能先存路径再装 Git）；真正错误在启动 Bash 会话时报出
     s.git_bash_path = s.git_bash_path.trim().trim_matches('"').trim().to_string();
@@ -1490,6 +1491,33 @@ fn main() {
     gitbash::set_manual(&cfg.git_bash_path);
     // 其他终端路径配置：启动即生效
     termpath::set_all(&cfg.term_paths);
+    // 「下次启动自动生效」：暂存目录里有比当前新的版本且开关开启 → 原地交换后
+    // 拉起新实例退出本进程（与 apply_update 命令同一套交换逻辑）。此刻尚未建窗口/
+    // 托盘/单实例互斥体，新实例可无冲突接力。失败不阻塞启动，暂存保留待手动替换。
+    if cfg.update_auto_apply {
+        let stage = data_dir.join("update");
+        if let Some(v) = updater::staged_version(&stage) {
+            if updater::is_newer(&v, env!("CARGO_PKG_VERSION")) {
+                match updater::apply(&stage) {
+                    Ok(()) => {
+                        eprintln!("[ServicePilot] 已自动替换为暂存的新版本 v{v}，正在重启…");
+                        if let Ok(cur) = std::env::current_exe() {
+                            let _ = std::process::Command::new(&cur)
+                                .env("SP_UPDATE_RELAUNCH", "1")
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                        }
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!("[ServicePilot] 自动替换暂存更新失败（不影响本次启动，可手动重启替换）: {e}")
+                    }
+                }
+            }
+        }
+    }
     let mut manager = Manager::new();
     for a in manager.reattach(&data_dir) {
         eprintln!("[ServicePilot] {}", a);
@@ -1983,8 +2011,11 @@ fn open_repo_url() -> Result<(), String> {
 /// async + spawn_blocking：探测要外调 curl（秒级），同步命令会占死主线程导致界面未响应。
 #[tauri::command]
 async fn check_update(state: tauri::State<'_, AppState>) -> Result<updater::UpdateInfo, String> {
-    let pref = state.settings.lock().unwrap().update_source.clone();
-    tauri::async_runtime::spawn_blocking(move || updater::check(env!("CARGO_PKG_VERSION"), &pref))
+    let (pref, mirror) = {
+        let s = state.settings.lock().unwrap();
+        (s.update_source.clone(), s.update_custom_mirror.clone())
+    };
+    tauri::async_runtime::spawn_blocking(move || updater::check(env!("CARGO_PKG_VERSION"), &pref, &mirror))
         .await
         .map_err(|e| format!("后台任务失败: {e}"))?
 }
@@ -1994,9 +2025,12 @@ async fn check_update(state: tauri::State<'_, AppState>) -> Result<updater::Upda
 /// 同步命令会占死主线程，前端 update_progress 轮询命令就永远轮不到执行。
 #[tauri::command]
 async fn prepare_update(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let pref = state.settings.lock().unwrap().update_source.clone();
+    let (pref, mirror) = {
+        let s = state.settings.lock().unwrap();
+        (s.update_source.clone(), s.update_custom_mirror.clone())
+    };
     let stage = state.data_dir.join("update");
-    tauri::async_runtime::spawn_blocking(move || updater::prepare(&stage, env!("CARGO_PKG_VERSION"), &pref))
+    tauri::async_runtime::spawn_blocking(move || updater::prepare(&stage, env!("CARGO_PKG_VERSION"), &pref, &mirror))
         .await
         .map_err(|e| format!("后台任务失败: {e}"))?
 }

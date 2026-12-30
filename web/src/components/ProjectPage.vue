@@ -40,7 +40,8 @@
               <div class="commit-msg">{{ c.message }}</div>
               <details v-if="c.files.length" class="commit-files">
                 <summary>变更文件（{{ c.files.length }}）</summary>
-                <div v-for="(f, j) in c.files" :key="j" class="commit-file">
+                <div v-for="(f, j) in c.files" :key="j" class="commit-file clickable" title="点击查看该文件的差异"
+                     @click="openDiff(c.revision, f)">
                   <span class="chg-act-badge" :class="chgActCls(f.action)">{{ f.action }}</span>
                   <span class="chg-path">{{ f.path }}</span>
                 </div>
@@ -65,11 +66,12 @@
           <div class="ph-body ph-changes">
             <div v-if="!changes.length" class="ph-empty">{{ changesHint }}</div>
             <template v-else-if="chgView === 'list'">
-              <div v-for="f in changes" :key="f.path" class="commit-file">
+              <div v-for="f in changes" :key="f.path" class="commit-file clickable" title="点击查看该文件与基线的差异"
+                   @click="openDiff(null, f)">
                 <input class="ph-chk" type="checkbox" :checked="sel.has(f.path)"
                        :disabled="svnUncommittable(f)"
                        :title="svnUncommittable(f) ? '该条目 SVN 无法直接提交（未纳管等），需先 svn add 或处理' : ''"
-                       @change="onCheck(f.path, $event)" @contextmenu.prevent="igMenu($event, f.path)" />
+                       @change="onCheck(f.path, $event)" @click.stop @contextmenu.prevent="igMenu($event, f.path)" />
                 <span class="chg-act-badge" :class="chgActCls(f.action)">{{ f.action }}</span>
                 <span class="chg-path">{{ f.path }}</span>
               </div>
@@ -85,10 +87,11 @@
                   <span class="chg-path">{{ row.label }}</span>
                 </div>
                 <!-- 文件行 -->
-                <div v-else class="commit-file" :style="{ paddingLeft: row.depth * 16 + 'px' }">
+                <div v-else class="commit-file clickable" :style="{ paddingLeft: row.depth * 16 + 'px' }"
+                     title="点击查看该文件与基线的差异" @click="openDiff(null, row.f)">
                   <input class="ph-chk" type="checkbox" :checked="sel.has(row.f.path)" :disabled="svnUncommittable(row.f)"
                          :title="svnUncommittable(row.f) ? '该条目 SVN 无法直接提交（未纳管等），需先 svn add 或处理' : ''"
-                         @change="onCheck(row.f.path, $event)" @contextmenu.prevent="igMenu($event, row.f.path)" />
+                         @change="onCheck(row.f.path, $event)" @click.stop @contextmenu.prevent="igMenu($event, row.f.path)" />
                   <span class="chg-act-badge" :class="chgActCls(row.f.action)">{{ row.f.action }}</span>
                   <span class="chg-path">{{ row.f.name }}</span>
                 </div>
@@ -221,6 +224,12 @@ import { openProjectTerminal } from "../stores/term.js";
 // ---------------- 提交历史 ----------------
 const commits = ref([]);
 const commitsHint = ref("加载中…");
+
+// 点击变更文件行：查看差异（rev 为 null → 待提交变更 vs 基线）
+function openDiff(rev, f) {
+  Object.assign(modals.vcsdiff, { pid: props.tab.pid, rev, path: f.path, action: f.action, visible: true });
+}
+
 async function loadCommits() {
   commitsHint.value = "加载中…";
   try {

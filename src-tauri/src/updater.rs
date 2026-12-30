@@ -23,29 +23,54 @@ use std::time::Duration;
 pub const REPO_API: &str = "https://api.github.com/repos/fengxue409/servicepilot/releases/latest";
 
 pub const SRC_OFFICIAL: &str = "official";
+pub const SRC_CUSTOM: &str = "custom";
 
-#[derive(Debug)]
+/// 更新源描述。字段用 String：内置源来自常量，自定义源（用户填的镜像前缀）
+/// 只能在运行时构造，&'static str 装不下动态内容。
+#[derive(Debug, Clone)]
 pub struct Source {
     /// settings.update_source 里的取值
-    pub id: &'static str,
+    pub id: String,
     /// 展示名
-    pub label: &'static str,
+    pub label: String,
     /// 代理前缀（加在 github.com URL 前）；official 为空
-    pub prefix: &'static str,
+    pub prefix: String,
 }
 
 // static 而非 const：auto 模式并发探测要跨线程借用引用
 // 实测 ghproxy.net / ghfast.top 已失效（超时 / 空回复 / 403 Invalid input），
 // 保留只会拖慢失败路径并制造错误噪音；gh-proxy.com 可完整代理 releases API。
-pub static SOURCES: [Source; 2] = [
-    Source { id: SRC_OFFICIAL, label: "官方 GitHub", prefix: "" },
-    Source { id: "gh-proxy.com", label: "代理 gh-proxy.com", prefix: "https://gh-proxy.com/" },
-];
+// ghproxy.net 只代理 github.com 文件路径、不代理 api.github.com，对更新流程无用。
+pub fn builtin_sources() -> Vec<Source> {
+    vec![
+        Source { id: SRC_OFFICIAL.into(), label: "官方 GitHub".into(), prefix: String::new() },
+        Source { id: "gh-proxy.com".into(), label: "代理 gh-proxy.com".into(), prefix: "https://gh-proxy.com/".into() },
+    ]
+}
+
+/// 归一自定义镜像前缀：去引号空白；无 scheme 补 https://；确保结尾带 /。
+/// 空 → 空（表示未配置）。
+pub fn norm_mirror(v: &str) -> String {
+    let v = v.trim().trim_matches('"').trim();
+    if v.is_empty() {
+        return String::new();
+    }
+    let v = if v.starts_with("http://") || v.starts_with("https://") {
+        v.to_string()
+    } else {
+        format!("https://{v}")
+    };
+    if v.ends_with('/') {
+        v
+    } else {
+        format!("{v}/")
+    }
+}
 
 /// 归一更新源取值：非法/缺失 → auto（按序自动探测）
 pub fn norm_source(v: &str) -> String {
     let v = v.trim();
-    if v == "auto" || SOURCES.iter().any(|s| s.id == v) {
+    if v == "auto" || v == SRC_CUSTOM || builtin_sources().iter().any(|s| s.id == v) {
         v.to_string()
     } else {
         "auto".into()
@@ -357,6 +382,8 @@ impl HideWindow for Command {}
 
 // ---------------- 更新源 ----------------
 
+/// Release JSON 解析结果
+#[derive(Debug)]
 pub struct LatestRelease {
     pub tag: String,
     pub notes: String,
@@ -376,7 +403,7 @@ static CHOSEN: OnceLock<String> = OnceLock::new();
 fn fetch_by(src: &Source) -> Result<LatestRelease, String> {
     let url = format!("{}{}", src.prefix, REPO_API);
     let body = curl(&["-H", "Accept: application/vnd.github+json", &url])?;
-    parse_release(&body, src.label, src.prefix)
+    parse_release(&body, &src.label, &src.prefix)
 }
 
 /// Release JSON → 更新信息。附件优先级：单文件 exe > 旧 zip > 兜底 zip。
@@ -419,33 +446,50 @@ fn parse_release(body: &str, label: &str, prefix: &str) -> Result<LatestRelease,
     Ok(LatestRelease { tag, notes, size, download_url: url, source: label.into(), is_exe })
 }
 
-/// 取最新 Release：pref 指定具体源则只用该源（失败即报错不回退）；
-/// auto 并发探测全部源、取首个成功者，全部失败时汇总每个源的具体错误（脱敏）
-pub fn fetch_latest(pref: &str) -> Result<LatestRelease, String> {
+/// 取最新 Release。pref 指定具体源则只用该源（失败即报错不回退；custom 需已配置
+/// 镜像前缀）；auto 并发探测全部源（自定义镜像已配置时排在最前——用户自选的通常
+/// 最快）、取首个成功者，全部失败时汇总每个源的具体错误（脱敏）
+pub fn fetch_latest(pref: &str, mirror: &str) -> Result<LatestRelease, String> {
     let pref = norm_source(pref);
+    let mirror = norm_mirror(mirror);
+    // 探测列表：custom 已配置时排最前，后接内置源
+    let mut probe: Vec<Source> = Vec::new();
+    if !mirror.is_empty() {
+        probe.push(Source {
+            id: SRC_CUSTOM.into(),
+            label: format!("代理 {mirror}"),
+            prefix: mirror.clone(),
+        });
+    }
+    probe.extend(builtin_sources());
+
+    if pref == SRC_CUSTOM && mirror.is_empty() {
+        return Err("更新源为自定义镜像但未配置镜像地址，请在设置中填写（如 https://gh-proxy.com/）".into());
+    }
     if pref != "auto" {
-        let src = SOURCES.iter().find(|s| s.id == pref).unwrap();
+        let src = probe.iter().find(|s| s.id == pref).expect("pref 已归一，必在 probe 中");
         return fetch_by(src).map_err(|e| format!("更新源 {} 不可用: {e}", src.label));
     }
     if let Some(id) = CHOSEN.get() {
-        if let Some(src) = SOURCES.iter().find(|s| s.id == id.as_str()) {
+        if let Some(src) = probe.iter().find(|s| s.id == id.as_str()) {
             if let Ok(r) = fetch_by(src) {
                 return Ok(r);
             }
         }
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    for src in SOURCES.iter() {
+    for src in probe.iter() {
         let tx = tx.clone();
+        let src = src.clone();
         std::thread::spawn(move || {
             // 成功与失败都发送：失败原因要汇总给用户，不能再被静默吞掉
-            let r = fetch_by(src).map_err(|e| format!("{}: {e}", src.label));
+            let r = fetch_by(&src).map_err(|e| format!("{}: {e}", src.label));
             let _ = tx.send(r);
         });
     }
     drop(tx);
     let mut errors: Vec<String> = Vec::new();
-    for _ in 0..SOURCES.len() {
+    for _ in 0..probe.len() {
         match rx.recv() {
             Ok(Ok(r)) => {
                 let _ = CHOSEN.set(r.source.clone());
@@ -462,8 +506,8 @@ pub fn fetch_latest(pref: &str) -> Result<LatestRelease, String> {
     ))
 }
 
-pub fn check(current: &str, pref: &str) -> Result<UpdateInfo, String> {
-    let rel = fetch_latest(pref)?;
+pub fn check(current: &str, pref: &str, mirror: &str) -> Result<UpdateInfo, String> {
+    let rel = fetch_latest(pref, mirror)?;
     Ok(UpdateInfo {
         current: current.to_string(),
         latest: rel.tag.trim_start_matches('v').to_string(),
@@ -486,8 +530,8 @@ pub fn staged_version(stage: &Path) -> Option<String> {
 
 /// 预下载：下载安装包 → 解压 → 暂存新程序到 <data>/update/（不交换不重启）。
 /// 成功返回新版本号并把进度置 ready，前端轮询到后提示用户重启替换。
-pub fn prepare(stage: &Path, cur_ver: &str, pref: &str) -> Result<String, String> {
-    let r = prepare_inner(stage, cur_ver, pref);
+pub fn prepare(stage: &Path, cur_ver: &str, pref: &str, mirror: &str) -> Result<String, String> {
+    let r = prepare_inner(stage, cur_ver, pref, mirror);
     match r {
         Ok(v) => {
             set_progress("ready", 1, 1);
@@ -500,8 +544,8 @@ pub fn prepare(stage: &Path, cur_ver: &str, pref: &str) -> Result<String, String
     }
 }
 
-fn prepare_inner(stage: &Path, cur_ver: &str, pref: &str) -> Result<String, String> {
-    let rel = fetch_latest(pref)?;
+fn prepare_inner(stage: &Path, cur_ver: &str, pref: &str, mirror: &str) -> Result<String, String> {
+    let rel = fetch_latest(pref, mirror)?;
     if !is_newer(&rel.tag, cur_ver) {
         return Err(format!("当前已是最新版本 v{cur_ver}"));
     }
@@ -697,9 +741,27 @@ mod tests {
         assert_eq!(norm_source("auto"), "auto");
         assert_eq!(norm_source(" official "), "official");
         assert_eq!(norm_source("gh-proxy.com"), "gh-proxy.com");
+        assert_eq!(norm_source("custom"), "custom");
         assert_eq!(norm_source("nope"), "auto", "非法值回 auto");
         assert_eq!(norm_source("ghproxy.net"), "auto", "失效源已移除 → 回退 auto");
         assert_eq!(norm_source(""), "auto");
+    }
+
+    #[test]
+    fn mirror_normalize() {
+        assert_eq!(norm_mirror(""), "");
+        assert_eq!(norm_mirror("   "), "");
+        assert_eq!(norm_mirror("gh-proxy.com"), "https://gh-proxy.com/");
+        assert_eq!(norm_mirror(" https://gh-proxy.com "), "https://gh-proxy.com/");
+        assert_eq!(norm_mirror("\"https://my.mirror/gh/\""), "https://my.mirror/gh/");
+        assert_eq!(norm_mirror("http://127.0.0.1:8080"), "http://127.0.0.1:8080/", "内网自部署可用 http");
+    }
+
+    /// custom 源未配置镜像时给出明确指引，而不是静默失败
+    #[test]
+    fn custom_source_requires_mirror() {
+        let err = fetch_latest("custom", "").unwrap_err();
+        assert!(err.contains("未配置镜像地址"), "实际错误: {err}");
     }
 
     #[test]
@@ -769,13 +831,13 @@ mod tests {
     fn diag_sources() {
         eprintln!("=== 探测到的代理: {:?}", detect_net_proxy());
         eprintln!("=== curl 参数: {:?}", net_proxy_args().0);
-        for src in SOURCES.iter() {
+        for src in builtin_sources().iter() {
             match fetch_by(src) {
                 Ok(r) => eprintln!("{} OK: tag={} size={} exe={} url={}", src.label, r.tag, r.size, r.is_exe, r.download_url),
                 Err(e) => eprintln!("{} ERR: {e}", src.label),
             }
         }
-        eprintln!("=== fetch_latest(auto): {:?}", fetch_latest("auto").map(|r| (r.tag, r.source, r.is_exe)));
-        eprintln!("=== check('1.0.17','auto'): {:?}", check("1.0.17", "auto").map(|i| (i.latest, i.has_update, i.source)));
+        eprintln!("=== fetch_latest(auto): {:?}", fetch_latest("auto", "").map(|r| (r.tag, r.source, r.is_exe)));
+        eprintln!("=== check('1.0.17','auto'): {:?}", check("1.0.17", "auto", "").map(|i| (i.latest, i.has_update, i.source)));
     }
 }

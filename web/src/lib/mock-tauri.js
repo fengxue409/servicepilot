@@ -75,6 +75,7 @@ const PROXY_HISTORY = [
 const SETTINGS = {
   theme: "light", log_font_size: 13, auto_start: false, notify: true,
   close_to_tray: true, default_term: "cmd",
+  update_source: "auto", update_auto_apply: true, update_custom_mirror: "",
 };
 
 export function installMock() {

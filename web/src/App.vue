@@ -38,6 +38,7 @@
         <span>ServicePilot v{{ store.version || "…" }}</span>
         <em v-if="hasUpdate" class="upd-dot" title="发现新版本"></em>
         <span style="flex: 1"></span>
+        <button class="upd-check" title="GitHub 仓库（源码 / 发布 / 问题反馈）" @click="openRepo"><SpIcon name="github" :size="13" /></button>
         <button class="upd-check" :class="{ loading: checking }" title="检查更新" @click="checkUpdate"><SpIcon name="refresh" :size="12" /></button>
       </div>
     </aside>
@@ -214,6 +215,15 @@ async function checkUpdate() {
     checking.value = false;
   }
 }
+// 左下角 GitHub 图标：后端取 Cargo.toml repository 打系统浏览器；mock/浏览器预览直接 window.open
+const REPO_URL = "https://github.com/fengxue409/servicepilot";
+function openRepo() {
+  if (window.__SP_MOCK__) {
+    window.open(REPO_URL, "_blank");
+    return;
+  }
+  invoke("open_repo_url").catch(() => window.open(REPO_URL, "_blank"));
+}
 function applyStagedClick() {
   if (!store.stagedVer) return;
   invoke("apply_update").catch((e) => toast(`重启替换失败: ${e}`, true));
@@ -235,7 +245,7 @@ onMounted(async () => {
   try {
     store.settings = await invoke("get_settings");
   } catch (_) {
-    store.settings = { auto_start: false, notify: true, close_to_tray: true, theme: "dark" };
+    store.settings = { auto_start: false, notify: true, close_to_tray: true, theme: "dark", update_auto_apply: true, update_custom_mirror: "" };
   }
   applyTheme(store.settings.theme);
   applyLogFont(store.settings.log_font_size);
