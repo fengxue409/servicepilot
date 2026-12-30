@@ -74,6 +74,11 @@ CLI 与 GUI 共享运行状态，任一侧启动的服务在另一侧可见可�
   ws show                             查看各项目绑定状态与版本控制类型
   vcs log <项目> [条数]               提交历史（作者/时间/信息/变更文件）
   vcs status <项目>                   待提交（未提交）变更列表
+  vcs export <项目> <开始> <结束|latest> [目标目录]
+                                      区间导出变更文件包（按目录结构拷出 + 变更清单.txt）
+  vcs patch <项目> <开始> <结束|latest> [补丁包.zip]
+                                      区间导出补丁包（变更文件按目录结构打进 zip）
+                                      省略目标时导出到「桌面\\ServicePilot导出\\」（git 支持哈希前缀）
 日志
   logs <项目>/<服务> [行数]           查看最近日志（默认 50 行；logs x/y 3 = 最近 3 行）
   logs -f <项目>/<服务> [行数]        跟读日志（REPL 中按回车退出）；
@@ -1356,6 +1361,49 @@ pub fn vcs_status_cmd(ctx: &mut Ctx, args: &[String]) {
         }
         Err(e) => err_prefix(&e),
     }
+}
+
+/// vcs export <项目> <开始> <结束|latest> [目标目录]
+/// 区间变更文件按原目录结构拷出，附变更清单.txt（部署增量包）
+pub fn vcs_export_cmd(ctx: &mut Ctx, args: &[String]) {
+    let [pid, start, end] = if args.len() >= 3 { [args[0].as_str(), args[1].as_str(), args[2].as_str()] } else {
+        err_prefix("用法: vcs export <项目> <开始版本> <结束版本|latest> [目标目录]");
+        return;
+    };
+    let Some((dir, vcs)) = need_ws(ctx, pid) else { return };
+    let dest = args.get(3).map(std::path::PathBuf::from).unwrap_or_else(|| default_export_dir(pid, start, end, false));
+    match servicepilot::vcs::export_files(std::path::Path::new(&dir), &vcs, pid, start, end, &dest) {
+        Ok(s) => ok_prefix(&s),
+        Err(e) => err_prefix(&e),
+    }
+}
+
+/// vcs patch <项目> <开始> <结束|latest> [zip路径]
+/// 区间变更文件打包 zip 补丁包（按目录结构 + 变更清单）
+pub fn vcs_patch_cmd(ctx: &mut Ctx, args: &[String]) {
+    let [pid, start, end] = if args.len() >= 3 { [args[0].as_str(), args[1].as_str(), args[2].as_str()] } else {
+        err_prefix("用法: vcs patch <项目> <开始版本> <结束版本|latest> [补丁包.zip]");
+        return;
+    };
+    let Some((dir, vcs)) = need_ws(ctx, pid) else { return };
+    let dest = args.get(3).map(std::path::PathBuf::from).unwrap_or_else(|| default_export_dir(pid, start, end, true));
+    match servicepilot::vcs::export_patch(std::path::Path::new(&dir), &vcs, pid, start, end, &dest) {
+        Ok(s) => ok_prefix(&s),
+        Err(e) => err_prefix(&e),
+    }
+}
+
+/// CLI 省略目标路径时的默认导出位置：桌面\ServicePilot导出\<项目>-<起>~<止>-<时间戳>
+fn default_export_dir(proj: &str, start: &str, end: &str, zip: bool) -> std::path::PathBuf {
+    let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+    let mut dir = std::path::PathBuf::from(base).join("Desktop").join("ServicePilot导出");
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    if zip {
+        dir.push(format!("{proj}-{start}~{end}-{ts}.zip"));
+    } else {
+        dir.push(format!("{proj}-{start}~{end}-{ts}"));
+    }
+    dir
 }
 
 pub fn cmd_start(ctx: &mut Ctx, args: &[String]) {

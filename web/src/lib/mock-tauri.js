@@ -105,6 +105,24 @@ export function installMock() {
           }
           case "vcs_log": return COMMITS;
           case "vcs_status": return CHANGES;
+          case "vcs_export_files":
+          case "vcs_export_patch":
+            return `mock ${args.dest ? String(args.dest) : "桌面\\\\ServicePilot导出\\\\mock"}（${args.start?.slice(0, 6)} ~ ${args.end === "latest" ? "最新" : args.end?.slice(0, 6)}）`;
+          case "vcs_diff":
+            return [
+              "diff --git a/web/src/styles/theme.css b/web/src/styles/theme.css",
+              "index 3f2a1b9..8c4d2e1 100644",
+              "--- a/web/src/styles/theme.css",
+              "+++ b/web/src/styles/theme.css",
+              "@@ -12,6 +12,8 @@",
+              " .card { padding: 8px; }",
+              "+.card:hover { box-shadow: 0 2px 8px rgba(0,0,0,.2); }",
+              " .card span { color: red; }",
+              "-.card b { font-weight: 700; }",
+              "+.card b { font-weight: 600; }",
+              "+.card i { font-style: italic; }",
+              "",
+            ].join("\n");
           case "list_ports": return PORTS;
           case "update_staged": return null;
           case "check_update": return { has_update: false, latest: "1.0.17", current: "1.0.18-dev", notes: "" };

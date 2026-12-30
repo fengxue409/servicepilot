@@ -94,8 +94,10 @@ fn run_oneshot_inner(args: &[String]) {
         "vcs" => match args.get(1).map(|s| s.as_str()) {
             Some("log") => commands::vcs_log_cmd(&mut ctx, &args[2..]),
             Some("status") | Some("st") => commands::vcs_status_cmd(&mut ctx, &args[2..]),
+            Some("export") => commands::vcs_export_cmd(&mut ctx, &args[2..]),
+            Some("patch") => commands::vcs_patch_cmd(&mut ctx, &args[2..]),
             _ => {
-                eprintln!("用法: vcs log|status <项目>");
+                eprintln!("用法: vcs log|status <项目> ｜ vcs export|patch <项目> <开始> <结束|latest> [目标]");
                 std::process::exit(2);
             }
         },

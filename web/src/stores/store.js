@@ -61,6 +61,7 @@ export const modals = reactive({
   upgrade: { visible: false },
   vcslog: { visible: false, pid: null },
   vcsstatus: { visible: false, pid: null },
+  vcsdiff: { visible: false, pid: null, rev: null, path: "", action: "" },
   settings: { visible: false, enlarged: false },
   ignore: { visible: false, proj: null, file: "", content: "" },
   proxy: { visible: false, pid: null },

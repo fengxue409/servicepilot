@@ -107,6 +107,12 @@ pub fn commit(workdir: &Path, vcs: &str, files: &[String], message: &str, push: 
 
 /// 运行外部命令，捕获 stdout；失败带 stderr
 fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+    Ok(String::from_utf8_lossy(&run_raw(dir, program, args)?).into_owned())
+}
+
+/// 字节版：svn plain diff 输出是混合编码（路径 GBK + 内容原样透传），
+/// lossy UTF-8 会把 GBK 路径弄乱，需由调用方按行双编码解码
+fn run_raw(dir: &Path, program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(dir);
     #[cfg(windows)]
@@ -119,16 +125,647 @@ fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
         let hint = if e.kind() == std::io::ErrorKind::NotFound { "（命令不存在或不在 PATH 中）" } else { "" };
         format!("执行 {program} 失败: {e}{hint}")
     })?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stdout = out.stdout.clone();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let stdout_lossy = String::from_utf8_lossy(&stdout).to_string();
     if !out.status.success() {
         return Err(format!(
             "{program} {} 失败: {}",
             args.first().unwrap_or(&""),
-            if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+            if stderr.trim().is_empty() { stdout_lossy.trim() } else { stderr.trim() }
         ));
     }
     Ok(stdout)
+}
+
+// ---------------- 单文件差异查看 ----------------
+
+/// 单文件差异文本（提交历史 / 待提交变更共用入口）。
+/// - `rev` 为 None：待提交变更 vs 基线（git: HEAD（含暂存区）；svn: BASE）
+/// - `rev` 为 Some：该提交内该文件的差异（git: show 相对父提交；svn: -c <rev>）
+/// - `action` 为 "?"（未纳管）：无基线可比，读工作区文件生成全新增伪差异
+/// 返回 unified diff 文本；无差异返回空串（前端提示「无文本差异」）。
+pub fn diff(workdir: &Path, vcs: &str, rev: Option<&str>, path: &str, action: &str) -> Result<String, String> {
+    match vcs {
+        "git" => git_diff(workdir, rev, path, action),
+        "svn" => svn_diff(workdir, rev, path, action),
+        other => Err(format!("未知版本控制系统类型: {other}")),
+    }
+}
+
+fn git_diff(workdir: &Path, rev: Option<&str>, path: &str, action: &str) -> Result<String, String> {
+    let (old, new) = split_rename(path);
+    if rev.is_none() && action == "?" {
+        return pseudo_added_diff(workdir, new.as_deref().unwrap_or(path), "git");
+    }
+    let mut args: Vec<String> = vec!["-c".into(), "core.quotepath=false".into()];
+    match rev {
+        Some(r) => {
+            if r.trim().is_empty() {
+                return Err("提交版本号为空".into());
+            }
+            args.extend([
+                "show".into(),
+                "--format=".into(),
+                "--no-ext-diff".into(),
+                "--find-renames".into(),
+                r.trim().to_string(),
+                "--".into(),
+            ]);
+        }
+        None => args.extend(["diff".into(), "HEAD".into(), "--find-renames".into(), "--".into()]),
+    }
+    args.push(old.to_string());
+    if let Some(n) = new {
+        args.push(n.to_string());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match run(workdir, "git", &args) {
+        Ok(out) => Ok(out),
+        Err(e) if rev.is_none() && e.contains("HEAD") => {
+            // 尚无提交的新仓库（HEAD 不存在）：暂存区里有内容的文件退回 --cached 对比
+            let mut cached: Vec<&str> = vec!["-c", "core.quotepath=false", "diff", "--cached", "--"];
+            cached.push(old);
+            if let Some(n) = new {
+                cached.push(n);
+            }
+            run(workdir, "git", &cached)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn svn_diff(workdir: &Path, rev: Option<&str>, path: &str, action: &str) -> Result<String, String> {
+    if rev.is_none() && action == "?" {
+        return pseudo_added_diff(workdir, &path.replace('\\', "/"), "svn");
+    }
+    let out = match rev {
+        Some(r) => {
+            let r = r.trim();
+            if r.is_empty() {
+                return Err("提交版本号为空".into());
+            }
+            // svn log 给的是仓库根相对路径（/branches/v3/src/a.rs），diff 需要工作副本相对路径
+            let wc_rel = svn_logpath_to_wc(workdir, path)?;
+            let p: String = wc_rel.unwrap_or_else(|| path.replace('\\', "/").trim_start_matches('/').to_string());
+            run_raw(workdir, "svn", &["diff", "-c", r, "--", &p])?
+        }
+        None => {
+            let p = path.replace('\\', "/");
+            run_raw(workdir, "svn", &["diff", "--", &p])?
+        }
+    };
+    Ok(decode_mixed(&out))
+}
+
+/// svn 提交历史路径（仓库根相对）→ 工作副本相对路径。
+/// 借 `svn info --xml`（强制 UTF-8）取工作副本 URL 与仓库根，剥掉二者之间的前缀段；
+/// info 结构对不上时返回 None（由调用方回退原路径剥掉首部 /）。
+fn svn_logpath_to_wc(workdir: &Path, logpath: &str) -> Result<Option<String>, String> {
+    let xml = run(workdir, "svn", &["info", "--xml"])?;
+    let (Some(url), Some(root)) = (xml_tag_text(&xml, "url"), xml_tag_text(&xml, "root")) else {
+        return Ok(None);
+    };
+    Ok(wc_rel_of(url, root, logpath))
+}
+
+/// 纯路径换算（便于单测）：工作副本 URL 在仓库根之后的路径段，从 logpath 头部剥掉。
+/// wc 根 == 仓库根时前缀为空，logpath 本身（去首部 /）就是 wc 相对路径。
+fn wc_rel_of(url: &str, root: &str, logpath: &str) -> Option<String> {
+    let Some(prefix) = url.strip_prefix(root.trim_end_matches('/')) else {
+        return None;
+    };
+    let prefix = prefix.trim_start_matches('/').replace('\\', "/");
+    let lp = logpath.trim().trim_start_matches('/').replace('\\', "/");
+    let rest = lp.strip_prefix(&prefix).unwrap_or(&lp);
+    Some(rest.trim_start_matches('/').to_string())
+}
+
+/// 拆分改名条目路径：git log --name-status 形如 "R100\told\tnew"，
+/// git status --porcelain 形如 "old -> new"
+fn split_rename(path: &str) -> (&str, Option<&str>) {
+    if let Some((a, b)) = path.split_once('\t') {
+        return (a.trim(), Some(b.trim()));
+    }
+    if let Some((a, b)) = path.split_once(" -> ") {
+        return (a.trim(), Some(b.trim()));
+    }
+    (path.trim(), None)
+}
+
+/// 未纳管（"?"）文件伪差异：无基线可比，读工作区文件生成全新增 unified diff。
+/// 二进制文件（含 \0）不产伪差异，返回说明文本。
+fn pseudo_added_diff(workdir: &Path, path: &str, vcs: &str) -> Result<String, String> {
+    let bytes = std::fs::read(workdir.join(path)).map_err(|e| format!("读取 {path} 失败: {e}"))?;
+    if bytes.contains(&0) {
+        return Ok(format!("{path}：二进制文件，无文本差异可比"));
+    }
+    let text = decode_mixed(&bytes);
+    let count = text.lines().count().max(1);
+    let head = match vcs {
+        "svn" => format!("Index: {path}\n{}\n--- /dev/null\t(revision 0)\n+++ {path}\t(working copy)\n", "=".repeat(67)),
+        _ => format!("diff --git a/{path} b/{path}\nnew file mode\n--- /dev/null\n+++ b/{path}\n"),
+    };
+    let mut out = format!("{head}@@ -0,0 +1,{count} @@\n");
+    for line in text.lines() {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// 行级混合编码解码：中文 Windows 上 svn 1.8 的 plain diff 输出是「路径 GBK +
+/// 文件内容原样透传」的混合编码（实测确认），整段按单一编码解必然有一半乱码。
+fn decode_mixed(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        out.push_str(&decode_line(line));
+    }
+    out
+}
+
+/// 单行双编码消歧：优先 UTF-8；但 GBK 字节对有概率整体凑成合法 UTF-8
+/// （如 GBK「中文」= D6 D0 CE C4 逐对都是合法 UTF-8 序列），此时按 UTF-8 解会得到
+/// 希腊/西文字符乱码。消歧办法：把 UTF-8 解码结果再按 GBK 回编，能精确还原原字节的
+/// 才是真 GBK 行（真 UTF-8 中文是 3 字节，GBK 是 2 字节，回编必不相等）。
+fn decode_line(line: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(line) {
+        if line.iter().all(|&b| b < 0x80) {
+            return s.to_string(); // 纯 ASCII：两种编码同形
+        }
+        let (re, _, had_errors) = encoding_rs::GBK.encode(s);
+        if !had_errors && re.as_ref() == line {
+            let (g, _, _) = encoding_rs::GBK.decode(line);
+            return g.into_owned();
+        }
+        return s.to_string();
+    }
+    let (g, _, _) = encoding_rs::GBK.decode(line);
+    g.into_owned()
+}
+
+// ---------------- 区间导出（变更文件包 / 补丁包） ----------------
+
+/// 区间内变更文件（工作副本相对路径，git 改名取新路径；svn 仓库路径已换算）
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RangeChange {
+    pub action: String,
+    pub path: String,
+}
+
+/// 收集 start~end（含两端）区间内全部变更文件（去重、按路径排序）。
+/// end 支持 "latest"/"head"（最新）；start 传较旧版本。git 依据最近 1000 条提交定位区间。
+pub fn range_changes(workdir: &Path, vcs: &str, start: &str, end: &str) -> Result<Vec<RangeChange>, String> {
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() || end.is_empty() {
+        return Err("开始/结束版本不能为空".into());
+    }
+    match vcs {
+        "git" => git_range_changes(workdir, start, end),
+        "svn" => svn_range_changes(workdir, start, end),
+        other => Err(format!("未知版本控制系统类型: {other}")),
+    }
+}
+
+/// 导出变更文件包：区间变更文件按原目录结构拷出到 dest_dir，附「变更清单.txt」。
+pub fn export_files(workdir: &Path, vcs: &str, proj: &str, start: &str, end: &str, dest_dir: &Path) -> Result<String, String> {
+    let items = range_changes(workdir, vcs, start, end)?;
+    if items.is_empty() {
+        return Err("区间内没有变更文件".into());
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+    let mut lines: Vec<String> = Vec::new();
+    let (mut n_ok, mut n_del, mut n_miss) = (0usize, 0usize, 0usize);
+    for it in &items {
+        let status = if it.action == "D" {
+            n_del += 1;
+            "已删除（未包含）".to_string()
+        } else {
+            let src = workdir.join(&it.path);
+            if src.is_dir() {
+                match copy_dir_all(&src, &dest_dir.join(&it.path)) {
+                    Ok(cnt) => {
+                        n_ok += cnt;
+                        format!("已导出（目录，含 {cnt} 个文件）")
+                    }
+                    Err(e) => {
+                        n_miss += 1;
+                        format!("目录拷贝失败: {e}")
+                    }
+                }
+            } else if src.is_file() {
+                // 父目录可能不存在（如 sub/新文件.txt 整目录新增），先建再拷
+                if let Some(parent) = dest_dir.join(&it.path).parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("创建目录 {}: {e}", parent.display()))?;
+                }
+                match std::fs::copy(&src, dest_dir.join(&it.path)) {
+                    Ok(_) => {
+                        n_ok += 1;
+                        "已导出".to_string()
+                    }
+                    Err(e) => {
+                        n_miss += 1;
+                        format!("拷贝失败: {e}")
+                    }
+                }
+            } else {
+                n_miss += 1;
+                "工作副本中已不存在（未包含）".to_string()
+            }
+        };
+        lines.push(format!("[{}] {}  {}", it.action, it.path, status));
+    }
+    std::fs::write(dest_dir.join("变更清单.txt"), manifest_text(proj, vcs, start, end, &lines))
+        .map_err(|e| format!("写变更清单失败: {e}"))?;
+    Ok(format!(
+        "已导出 {} 个文件到 {}（已删除跳过 {}，缺失 {}）",
+        n_ok,
+        dest_dir.display(),
+        n_del,
+        n_miss
+    ))
+}
+
+/// 导出补丁包：区间变更文件按目录结构打进 zip（STORE 不压缩，零第三方依赖），附变更清单。
+pub fn export_patch(workdir: &Path, vcs: &str, proj: &str, start: &str, end: &str, dest_zip: &Path) -> Result<String, String> {
+    let items = range_changes(workdir, vcs, start, end)?;
+    if items.is_empty() {
+        return Err("区间内没有变更文件".into());
+    }
+    if let Some(parent) = dest_zip.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+        }
+    }
+    let f = std::fs::File::create(dest_zip).map_err(|e| format!("创建 zip 失败: {e}"))?;
+    let mut zw = zipw::ZipWriter::new(f);
+    let mut lines: Vec<String> = Vec::new();
+    let (mut n_ok, mut n_del, mut n_miss) = (0usize, 0usize, 0usize);
+    // 收集待写入的 (zip内路径, 磁盘源路径)：文件直接入列，目录递归展开
+    let mut payloads: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for it in &items {
+        let status = if it.action == "D" {
+            n_del += 1;
+            "已删除（未包含）".to_string()
+        } else {
+            let src = workdir.join(&it.path);
+            if src.is_dir() {
+                match collect_dir_files(&src, workdir) {
+                    Ok(files) => {
+                        n_ok += files.len();
+                        let cnt = files.len();
+                        payloads.extend(files);
+                        format!("已包含（目录，含 {cnt} 个文件）")
+                    }
+                    Err(e) => {
+                        n_miss += 1;
+                        format!("目录收集失败: {e}")
+                    }
+                }
+            } else if src.is_file() {
+                payloads.push((it.path.clone(), src));
+                n_ok += 1;
+                "已包含".to_string()
+            } else {
+                n_miss += 1;
+                "工作副本中已不存在（未包含）".to_string()
+            }
+        };
+        lines.push(format!("[{}] {}  {}", it.action, it.path, status));
+    }
+    for (name, src) in &payloads {
+        let data = std::fs::read(src).map_err(|e| format!("读取 {name} 失败: {e}"))?;
+        zw.add(name, &data).map_err(|e| format!("写入 {name} 失败: {e}"))?;
+    }
+    let manifest_name = "_变更清单.txt";
+    zw.add(manifest_name, manifest_text(proj, vcs, start, end, &lines).as_bytes())
+        .map_err(|e| format!("写变更清单失败: {e}"))?;
+    zw.finish().map_err(|e| format!("生成 zip 失败: {e}"))?;
+    Ok(format!(
+        "补丁包已生成: {}（{} 个文件，已删除跳过 {}，缺失 {}）",
+        dest_zip.display(),
+        n_ok,
+        n_del,
+        n_miss
+    ))
+}
+
+/// 变更清单文本（导出目录与 zip 内共用同一格式）
+fn manifest_text(proj: &str, vcs: &str, start: &str, end: &str, lines: &[String]) -> String {
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let mut out = format!(
+        "ServicePilot 变更清单\n项目: {proj}\n版本控制: {vcs}\n版本区间: {start} ~ {end}\n导出时间: {now}\n变更条目数: {}\n\n",
+        lines.len()
+    );
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// 纯路径换算成安全的工作副本相对路径：拒绝空、绝对路径、盘符、`..` 段；
+/// 反斜杠归一为 /，去掉首部 /。不安全返回 None。
+fn safe_rel(path: &str) -> Option<String> {
+    let p = path.trim().replace('\\', "/");
+    let p = p.trim_start_matches('/').to_string();
+    if p.is_empty() || p.contains(':') {
+        return None;
+    }
+    if p.split('/').any(|seg| seg == ".." || seg.is_empty()) {
+        return None;
+    }
+    Some(p)
+}
+
+/// 把按「旧→新」顺序提交的变更条目折叠为去重排序的文件列表：
+/// 同文件以最新动作覆盖；git 改名/复制（R/C，路径形如 old\tnew 或 old -> new）取新路径
+/// 并摘除旧路径（旧路径只在更早提交中出现时才会残留）；svn 仓库路径由调用方先换算成
+/// 工作副本相对路径再喂进来；不安全路径（越界/盘符）直接丢弃。
+fn fold_changes(items: &[(String, String)]) -> Vec<RangeChange> {
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (action, path) in items {
+        let (old, new) = split_rename(path);
+        let act: String = if action.starts_with('R') || action.starts_with('C') {
+            action[..1].to_string()
+        } else {
+            action.trim().to_string()
+        };
+        if act.is_empty() {
+            continue;
+        }
+        if act == "R" || act == "C" {
+            if let Some(o) = safe_rel(old) {
+                map.remove(&o);
+            }
+        }
+        let Some(final_path) = safe_rel(new.unwrap_or(old)) else { continue };
+        map.insert(final_path, act);
+    }
+    let mut out: Vec<RangeChange> = map
+        .into_iter()
+        .map(|(path, action)| RangeChange { action, path })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+fn git_range_changes(workdir: &Path, start: &str, end: &str) -> Result<Vec<RangeChange>, String> {
+    const SCAN: u32 = 1000;
+    let commits = git_log(workdir, SCAN)?;
+    if commits.is_empty() {
+        return Err("仓库还没有提交记录".into());
+    }
+    // 完整哈希精确匹配，或 4 位以上前缀唯一匹配
+    let idx_of = |rev: &str| -> Option<usize> {
+        if let Some(i) = commits.iter().position(|c| c.revision.eq_ignore_ascii_case(rev)) {
+            return Some(i);
+        }
+        if rev.len() >= 4 {
+            let low = rev.to_lowercase();
+            let hits: Vec<usize> = commits
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.revision.to_lowercase().starts_with(&low))
+                .map(|(i, _)| i)
+                .collect();
+            if hits.len() == 1 {
+                return Some(hits[0]);
+            }
+        }
+        None
+    };
+    let end_idx = if end.eq_ignore_ascii_case("latest") || end.eq_ignore_ascii_case("head") {
+        0
+    } else {
+        idx_of(end).ok_or_else(|| format!("结束版本 {end} 不在最近 {SCAN} 条提交内"))?
+    };
+    let start_idx = idx_of(start).ok_or_else(|| format!("开始版本 {start} 不在最近 {SCAN} 条提交内"))?;
+    // 列表 newest-first：start（旧）下标应更大；传反了自动纠正
+    let (newer, older) = if start_idx >= end_idx { (end_idx, start_idx) } else { (start_idx, end_idx) };
+    // 折叠顺序要求旧→新：从 older 往 newer 反向遍历，新动作覆盖旧动作
+    let mut items: Vec<(String, String)> = Vec::new();
+    for c in commits[newer..=older].iter().rev() {
+        for f in &c.files {
+            items.push((f.action.clone(), f.path.clone()));
+        }
+    }
+    Ok(fold_changes(&items))
+}
+
+fn svn_range_changes(workdir: &Path, start: &str, end: &str) -> Result<Vec<RangeChange>, String> {
+    let rev = |r: &str| -> String {
+        // 兼容 r1888 写法；latest/head → HEAD
+        let t = r.trim();
+        if t.eq_ignore_ascii_case("latest") || t.eq_ignore_ascii_case("head") {
+            return "HEAD".into();
+        }
+        let s = t.strip_prefix(['r', 'R']).unwrap_or(t);
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
+            s.to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let s = rev(start);
+    let e = rev(end);
+    let xml = run(workdir, "svn", &["log", "-r", &format!("{s}:{e}"), "-v", "--xml"])?;
+    let commits = parse_svn_log_xml(&xml);
+    if commits.is_empty() {
+        return Err(format!("区间 {s}~{e} 没有提交记录（或版本号不存在）"));
+    }
+    // svn log 的路径是仓库根相对路径，逐条换算成工作副本相对路径；按提交分组
+    let mut groups: Vec<(u64, Vec<(String, String)>)> = Vec::new();
+    for c in &commits {
+        let mut g = Vec::new();
+        for f in &c.files {
+            let p = f.path.replace('\\', "/");
+            let wc_rel = svn_logpath_to_wc(workdir, &p)?.unwrap_or_else(|| p.trim_start_matches('/').to_string());
+            g.push((f.action.clone(), wc_rel));
+        }
+        groups.push((c.revision.trim().parse::<u64>().unwrap_or(0), g));
+    }
+    // svn -r s:e 输出顺序不定（s<e 升序、s>e 降序），统一按版本号升序（旧→新）再折叠
+    groups.sort_by_key(|(n, _)| *n);
+    let items: Vec<(String, String)> = groups.into_iter().flat_map(|(_, g)| g).collect();
+    Ok(fold_changes(&items))
+}
+
+/// 递归拷贝目录（std 无稳定的递归 copy，自实现；返回拷贝的文件数）
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<usize, String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("创建目录 {}: {e}", dst.display()))?;
+    let mut cnt = 0usize;
+    let rd = std::fs::read_dir(src).map_err(|e| format!("读取 {}: {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("遍历 {}: {e}", src.display()))?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            cnt += copy_dir_all(&sp, &dp)?;
+        } else if sp.is_file() {
+            std::fs::copy(&sp, &dp).map_err(|e| format!("拷贝 {}: {e}", sp.display()))?;
+            cnt += 1;
+        }
+    }
+    Ok(cnt)
+}
+
+/// 递归收集目录下全部文件，返回 (工作副本相对路径, 绝对路径) 列表（供 zip 打包）
+fn collect_dir_files(dir: &Path, workdir: &Path) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    let mut out = Vec::new();
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("读取 {}: {e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("遍历 {}: {e}", dir.display()))?;
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(collect_dir_files(&p, workdir)?);
+        } else if p.is_file() {
+            let rel = p
+                .strip_prefix(workdir)
+                .map_err(|_| format!("路径不在工作副本内: {}", p.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, p));
+        }
+    }
+    Ok(out)
+}
+
+/// 极简 ZIP 写出器：STORE 方式（不压缩）、UTF-8 文件名、零第三方依赖。
+/// 补丁包场景 jar/exe 等本就是压缩过的二进制，压缩率收益趋近于零，不压缩换来实现极简。
+mod zipw {
+    use std::io::Write;
+
+    struct Central {
+        name: Vec<u8>,
+        crc: u32,
+        size: u32,
+        offset: u32,
+        dos_time: u16,
+        dos_date: u16,
+    }
+
+    pub struct ZipWriter<W: Write> {
+        w: W,
+        offset: u32,
+        entries: Vec<Central>,
+        dos_time: u16,
+        dos_date: u16,
+    }
+
+    fn le16(v: u16) -> [u8; 2] {
+        v.to_le_bytes()
+    }
+    fn le32(v: u32) -> [u8; 4] {
+        v.to_le_bytes()
+    }
+
+    /// CRC-32 (IEEE 802.3，与 ZIP 规范一致)
+    pub(crate) fn crc32(data: &[u8]) -> u32 {
+        static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+        let t = TABLE.get_or_init(|| {
+            let mut t = [0u32; 256];
+            for i in 0..256u32 {
+                let mut c = i;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+                t[i as usize] = c;
+            }
+            t
+        });
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc = (crc >> 8) ^ t[((crc ^ b as u32) & 0xFF) as usize];
+        }
+        !crc
+    }
+
+    impl<W: Write> ZipWriter<W> {
+        pub fn new(mut w: W) -> Self {
+            let (dos_time, dos_date) = dos_datetime();
+            let _ = &mut w;
+            ZipWriter { w, offset: 0, entries: Vec::new(), dos_time, dos_date }
+        }
+
+        /// 追加一个文件（name 用 / 分隔的 UTF-8 路径）
+        pub fn add(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            let name = name.replace('\\', "/");
+            let nb = name.as_bytes();
+            let crc = crc32(data);
+            let size = data.len() as u32;
+            let off = self.offset;
+            let mut hdr = Vec::with_capacity(30 + nb.len());
+            hdr.extend_from_slice(&le32(0x0403_4b50)); // local file header
+            hdr.extend_from_slice(&le16(20)); // version needed
+            hdr.extend_from_slice(&le16(0x0800)); // flags: UTF-8 文件名
+            hdr.extend_from_slice(&le16(0)); // method: STORE
+            hdr.extend_from_slice(&le16(self.dos_time));
+            hdr.extend_from_slice(&le16(self.dos_date));
+            hdr.extend_from_slice(&le32(crc));
+            hdr.extend_from_slice(&le32(size)); // compressed
+            hdr.extend_from_slice(&le32(size)); // uncompressed
+            hdr.extend_from_slice(&le16(nb.len() as u16));
+            hdr.extend_from_slice(&le16(0)); // extra len
+            self.w.write_all(&hdr)?;
+            self.w.write_all(nb)?;
+            self.w.write_all(data)?;
+            self.offset += (hdr.len() + nb.len() + data.len()) as u32;
+            self.entries.push(Central { name: nb.to_vec(), crc, size, offset: off, dos_time: self.dos_time, dos_date: self.dos_date });
+            Ok(())
+        }
+
+        /// 写出中央目录与 EOCD，收尾
+        pub fn finish(mut self) -> std::io::Result<()> {
+            let cd_start = self.offset;
+            let mut cd = Vec::new();
+            for e in &self.entries {
+                cd.extend_from_slice(&le32(0x0201_4b50)); // central directory header
+                cd.extend_from_slice(&le16(20)); // version made by
+                cd.extend_from_slice(&le16(20)); // version needed
+                cd.extend_from_slice(&le16(0x0800));
+                cd.extend_from_slice(&le16(0)); // method
+                cd.extend_from_slice(&le16(e.dos_time));
+                cd.extend_from_slice(&le16(e.dos_date));
+                cd.extend_from_slice(&le32(e.crc));
+                cd.extend_from_slice(&le32(e.size));
+                cd.extend_from_slice(&le32(e.size));
+                cd.extend_from_slice(&le16(e.name.len() as u16));
+                cd.extend_from_slice(&le16(0)); // extra
+                cd.extend_from_slice(&le16(0)); // comment
+                cd.extend_from_slice(&le16(0)); // disk
+                cd.extend_from_slice(&le16(0)); // internal attrs
+                cd.extend_from_slice(&le32(0)); // external attrs
+                cd.extend_from_slice(&le32(e.offset));
+                cd.extend_from_slice(&e.name);
+            }
+            self.w.write_all(&cd)?;
+            let cd_size = cd.len() as u32;
+            let mut eocd = Vec::with_capacity(22);
+            eocd.extend_from_slice(&le32(0x0605_4b50));
+            eocd.extend_from_slice(&le16(0)); // disk
+            eocd.extend_from_slice(&le16(0));
+            eocd.extend_from_slice(&le16(self.entries.len() as u16));
+            eocd.extend_from_slice(&le16(self.entries.len() as u16));
+            eocd.extend_from_slice(&le32(cd_size));
+            eocd.extend_from_slice(&le32(cd_start));
+            eocd.extend_from_slice(&le16(0)); // comment len
+            self.w.write_all(&eocd)?;
+            self.w.flush()
+        }
+    }
+
+    /// 当前时间的 DOS 时间/日期（ZIP 规范的打包位格式）
+    fn dos_datetime() -> (u16, u16) {
+        use chrono::{Datelike, Timelike};
+        let n = chrono::Local::now();
+        let y = n.year().clamp(1980, 2107) as u16 - 1980;
+        let date = (y << 9) | ((n.month() as u16) << 5) | n.day() as u16;
+        let time = ((n.hour() as u16) << 11) | ((n.minute() as u16) << 5) | (n.second() as u16 / 2);
+        (time, date)
+    }
 }
 
 // ---------------- Git ----------------
@@ -234,6 +871,11 @@ fn xml_tag_text<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
 
 fn svn_log(workdir: &Path, limit: u32) -> Result<Vec<CommitEntry>, String> {
     let xml = run(workdir, "svn", &["log", "-l", &limit.to_string(), "-v", "--xml"])?;
+    Ok(parse_svn_log_xml(&xml))
+}
+
+/// 解析 `svn log --xml` 输出（提交历史 / 区间导出共用）
+fn parse_svn_log_xml(xml: &str) -> Vec<CommitEntry> {
     let mut commits = Vec::new();
     for chunk in xml.split("<logentry").skip(1) {
         // 每段：revision="N"> ... </logentry>（最后一段可能带 </log> 尾巴，截断处理即可）
@@ -274,7 +916,7 @@ fn svn_log(workdir: &Path, limit: u32) -> Result<Vec<CommitEntry>, String> {
             files,
         });
     }
-    Ok(commits)
+    commits
 }
 
 /// svn wc-status item → 单字母动作
@@ -776,6 +1418,308 @@ mod tests {
         assert_eq!(ignore_file_name("git").unwrap(), ".gitignore");
         assert!(append_ignore(p, "git", "c.log").unwrap());
         assert!(dir.join(".gitignore").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 单文件差异查看 ----
+
+    #[test]
+    fn split_rename_variants() {
+        // git log --name-status 的改名行（动作 R100，路径含 \t）
+        assert_eq!(split_rename("old.rs\tnew.rs"), ("old.rs", Some("new.rs")));
+        // git status --porcelain 的改名行
+        assert_eq!(split_rename("a -> b"), ("a", Some("b")));
+        // 普通路径
+        assert_eq!(split_rename("src/main.rs"), ("src/main.rs", None));
+    }
+
+    // ---- 区间导出（fold_changes / safe_rel / zipw） ----
+
+    #[test]
+    fn safe_rel_variants() {
+        assert_eq!(safe_rel("src/main.rs"), Some("src/main.rs".into()));
+        assert_eq!(safe_rel("\\src\\a.rs"), Some("src/a.rs".into()));
+        assert_eq!(safe_rel("/branches/v3/src/a.rs"), Some("branches/v3/src/a.rs".into()));
+        assert_eq!(safe_rel(""), None);
+        assert_eq!(safe_rel("a/../b"), None);
+        assert_eq!(safe_rel("C:/x"), None);
+        assert_eq!(safe_rel("a//b"), None, "空段拒绝（防畸形路径）");
+    }
+
+    #[test]
+    fn fold_changes_dedup_and_rename() {
+        // 旧→新顺序：先 A a.rs，后 R 改名 a.rs -> b.rs，再 M b.rs
+        let items = vec![
+            ("A".to_string(), "a.rs".to_string()),
+            ("R100".to_string(), "a.rs\tb.rs".to_string()),
+            ("M".to_string(), "b.rs".to_string()),
+            ("A".to_string(), "src/新增.rs".to_string()),
+            ("D".to_string(), "old.txt".to_string()),
+        ];
+        let out = fold_changes(&items);
+        assert_eq!(out.len(), 3, "a.rs 被改名摘除，剩余 b.rs / src/新增.rs / old.txt");
+        assert_eq!(out[0], RangeChange { action: "M".into(), path: "b.rs".into() }, "同文件取最新动作");
+        assert_eq!(out[1], RangeChange { action: "D".into(), path: "old.txt".into() });
+        assert_eq!(out[2], RangeChange { action: "A".into(), path: "src/新增.rs".into() });
+        // 改名旧路径只在更早提交出现时才摘除：改名先于新增的顺序也能正确处理
+        let items2 = vec![
+            ("R100".to_string(), "x\ty".to_string()),
+            ("A".to_string(), "x".to_string()), // 旧→新顺序里 x 在改名之后又出现（如分支合并）
+        ];
+        let out2 = fold_changes(&items2);
+        assert_eq!(out2.len(), 2, "x 在改名后新增，两条都保留");
+    }
+
+    #[test]
+    fn fold_changes_sorts_and_drops_unsafe() {
+        let items = vec![
+            ("M".to_string(), "b.txt".to_string()),
+            ("M".to_string(), "../escape".to_string()),
+            ("M".to_string(), "a.txt".to_string()),
+        ];
+        let out = fold_changes(&items);
+        assert_eq!(out.len(), 2, "越界路径丢弃");
+        assert_eq!(out[0].path, "a.txt");
+        assert_eq!(out[1].path, "b.txt");
+    }
+
+    #[test]
+    fn crc32_known_value() {
+        // ZIP 规范的标准校验值
+        assert_eq!(zipw::crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(zipw::crc32(b""), 0);
+    }
+
+    #[test]
+    fn zip_writer_structure() {
+        // 写两个文件，手工解析 EOCD/中央目录验证结构合法性
+        let dir = std::env::temp_dir().join(format!("sp-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.zip");
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut zw = zipw::ZipWriter::new(f);
+            zw.add("a/b.txt", b"hello").unwrap();
+            zw.add("中文文件.txt", "中文内容".as_bytes()).unwrap();
+            zw.add("_变更清单.txt", b"manifest").unwrap();
+            zw.finish().unwrap();
+        }
+        let raw = std::fs::read(&path).unwrap();
+        // EOCD：最后 22 字节
+        let eocd = &raw[raw.len() - 22..];
+        assert_eq!(&eocd[0..4], &0x0605_4b50u32.to_le_bytes());
+        let count = u16::from_le_bytes([eocd[10], eocd[11]]) as usize;
+        let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as usize;
+        let cd_off = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as usize;
+        assert_eq!(count, 3);
+        assert_eq!(cd_off + cd_size + 22, raw.len());
+        // 中央目录签名与第一个本地头签名
+        assert_eq!(&raw[cd_off..cd_off + 4], &0x0201_4b50u32.to_le_bytes());
+        assert_eq!(&raw[0..4], &0x0403_4b50u32.to_le_bytes());
+        // UTF-8 文件名标志（第 7-8 字节 flags = 0x0800）
+        assert_eq!(&raw[6..8], &0x0800u16.to_le_bytes());
+        // 本地头内数据可回读校验（第一个条目 a/b.txt，STORE 无压缩）
+        let name_len = u16::from_le_bytes([raw[26], raw[27]]) as usize;
+        assert_eq!(&raw[30..30 + name_len], b"a/b.txt");
+        let data = &raw[30 + name_len..30 + name_len + 5];
+        assert_eq!(data, b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_mixed_line_wise() {
+        // svn plain diff 实测形态：路径行 GBK（"测试文件" = B2E2 CAD4 CEC4 BCFE），内容行 UTF-8
+        let raw = b"Index: \xB2\xE2\xCA\xD4\xCE\xC4\xBC\xFE.rs\r\n+\xE7\xAC\xAC\xE4\xB8\x80\xE8\xA1\x8C\nplain ascii\n";
+        assert_eq!(
+            decode_mixed(raw),
+            "Index: 测试文件.rs\r\n+第一行\nplain ascii\n",
+            "GBK 行按 GBK 解、UTF-8 行保持原样"
+        );
+        // 纯 UTF-8 输入原样通过
+        assert_eq!(decode_mixed(b"+\xE4\xB8\xAD\xE6\x96\x87\n"), "+中文\n");
+        // 陷阱用例：GBK「中文」(D6D0 CEC4) 恰好是合法 UTF-8 序列，须靠 GBK 回编消歧识别
+        assert_eq!(decode_line(&[0xD6, 0xD0, 0xCE, 0xC4]), "中文");
+        // 真 UTF-8「中文」不能被误判成 GBK
+        assert_eq!(decode_line(&[0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87]), "中文");
+        // 非法 UTF-8 的 GBK 行正常回退
+        assert_eq!(decode_line(b"\xB2\xE2\xCA\xD4"), "测试");
+    }
+
+    #[test]
+    fn pseudo_added_diff_shapes() {
+        let dir = std::env::temp_dir().join(format!("sp-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("new.txt"), "a\nb\n").unwrap();
+        let git = pseudo_added_diff(&dir, "new.txt", "git").unwrap();
+        assert!(git.starts_with("diff --git a/new.txt b/new.txt\n"));
+        assert!(git.contains("@@ -0,0 +1,2 @@"));
+        assert!(git.ends_with("+a\n+b\n"));
+        let svn = pseudo_added_diff(&dir, "new.txt", "svn").unwrap();
+        assert!(svn.starts_with("Index: new.txt\n"));
+        assert!(svn.contains("+++ new.txt\t(working copy)"));
+        // 二进制（含 \0）不产伪差异，返回说明文本
+        std::fs::write(dir.join("bin.dat"), [0x00u8, 0x01, 0x02]).unwrap();
+        let bin = pseudo_added_diff(&dir, "bin.dat", "git").unwrap();
+        assert!(bin.contains("二进制文件"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wc_rel_of_variants() {
+        // 常见形态：wc 在仓库的子目录（/branches/v3），logpath 带该前缀
+        assert_eq!(
+            wc_rel_of("https://srv/repo/branches/v3", "https://srv/repo", "/branches/v3/src/manager.rs").as_deref(),
+            Some("src/manager.rs")
+        );
+        // wc 根 == 仓库根：前缀为空，logpath 去首部 / 即为 wc 相对路径
+        assert_eq!(
+            wc_rel_of("file:///F:/repo", "file:///F:/repo", "/src/测试文件.rs").as_deref(),
+            Some("src/测试文件.rs")
+        );
+        // logpath 不带前缀（异常形态）：原样回退
+        assert_eq!(wc_rel_of("https://srv/repo/v3", "https://srv/repo", "/trunk/a.rs").as_deref(), Some("trunk/a.rs"));
+        // url 与 root 不同源（结构对不上）：None → 调用方回退
+        assert_eq!(wc_rel_of("https://srv/repo", "https://other/repo", "/a.rs"), None);
+    }
+
+    // ---- 真机端到端冒烟（需本机 git/svn，默认跳过） ----
+    // cargo test -p servicepilot real_repo -- --ignored --nocapture
+
+    #[test]
+    #[ignore]
+    fn real_repo_git_diff() {
+        let dir = std::env::temp_dir().join(format!("sp-realg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let w = Path::new(&dir);
+        run(w, "git", &["init", "-q"]).unwrap();
+        std::fs::write(dir.join("中文.rs"), "第一行\nsecond\n").unwrap();
+        run(w, "git", &["add", "-A"]).unwrap();
+        run(w, "git", &["commit", "-q", "-m", "init"]).unwrap();
+        std::fs::write(dir.join("中文.rs"), "第一行改\nsecond\n").unwrap();
+        // 待提交差异
+        let pending = diff(w, "git", None, "中文.rs", "M").unwrap();
+        println!("--- git pending ---\n{pending}");
+        assert!(pending.contains("+第一行改"), "待提交差异应含新增行");
+        // 提交内差异
+        let rev = run(w, "git", &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let committed = diff(w, "git", Some(&rev), "中文.rs", "M").unwrap();
+        println!("--- git committed ---\n{committed}");
+        assert!(committed.contains("+++ b/中文.rs"), "提交差异应含文件头（quotepath 已关）");
+        // 未纳管伪差异
+        std::fs::write(dir.join("新文件.txt"), "a\nb\n").unwrap();
+        let untracked = diff(w, "git", None, "新文件.txt", "?").unwrap();
+        println!("--- git untracked pseudo ---\n{untracked}");
+        assert!(untracked.contains("+a\n+b\n"), "未纳管文件应生成全新增伪差异");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_repo_svn_diff() {
+        let base = std::env::temp_dir().join(format!("sp-reals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let repo_url = format!("file:///{}/repo", base.to_str().unwrap().replace('\\', "/"));
+        run(&base, "svnadmin", &["create", "repo"]).unwrap();
+        run(&base, "svn", &["co", "-q", &repo_url, "wc"]).unwrap();
+        let wc = base.join("wc");
+        std::fs::create_dir_all(wc.join("src")).unwrap();
+        std::fs::write(wc.join("src").join("测试文件.rs"), "第一行注释\nsecond\n").unwrap();
+        run(&wc, "svn", &["add", "-q", "src"]).unwrap(); // 递归加入目录与其下文件
+        run(&wc, "svn", &["commit", "-q", "-m", "初始导入"]).unwrap();
+        std::fs::write(wc.join("src").join("测试文件.rs"), "第一行已修改\nsecond\n").unwrap();
+        // 待提交差异：路径 GBK 须被正确解码
+        let pending = diff(&wc, "svn", None, "src\\测试文件.rs", "M").unwrap();
+        println!("--- svn pending ---\n{pending}");
+        assert!(pending.contains("Index: src/测试文件.rs"), "GBK 路径头应正确解码");
+        assert!(pending.contains("+第一行已修改"), "UTF-8 内容行应保持原样");
+        // 提交内差异：仓库根相对路径 → wc 相对路径换算
+        std::fs::write(wc.join("src").join("测试文件.rs"), "第一行已修改\nsecond\n第三行新增\n").unwrap();
+        run(&wc, "svn", &["commit", "-q", "-m", "第二笔修改"]).unwrap();
+        let committed = diff(&wc, "svn", Some("2"), "/src/测试文件.rs", "M").unwrap();
+        println!("--- svn committed rev2 ---\n{committed}");
+        assert!(committed.contains("+++ src/测试文件.rs"), "提交差异路径头应正确");
+        // 已删除文件的历史差异
+        run(&wc, "svn", &["del", "-q", "src/测试文件.rs"]).unwrap();
+        run(&wc, "svn", &["commit", "-q", "-m", "删除"]).unwrap();
+        let deleted = diff(&wc, "svn", Some("3"), "/src/测试文件.rs", "D").unwrap();
+        println!("--- svn deleted rev3 ---\n{deleted}");
+        assert!(deleted.contains("@@"), "已删除文件的历史差异应可查看");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_repo_git_range_export() {
+        // 区间导出全链路冒烟：临时 git 仓库 → range_changes → export_files / export_patch
+        let dir = std::env::temp_dir().join(format!("sp-realr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let w = Path::new(&dir);
+        run(w, "git", &["init", "-q"]).unwrap();
+        run(w, "git", &["config", "user.name", "t"]).unwrap();
+        run(w, "git", &["config", "user.email", "t@t.t"]).unwrap();
+        std::fs::write(dir.join("a.rs"), "第一行\n").unwrap();
+        std::fs::write(dir.join("del.txt"), "将被删除\n").unwrap();
+        run(w, "git", &["add", "-A"]).unwrap();
+        run(w, "git", &["commit", "-q", "-m", "c1"]).unwrap();
+        let c1 = run(w, "git", &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(dir.join("a.rs"), "第一行改\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "新增\n").unwrap();
+        run(w, "git", &["add", "-A"]).unwrap();
+        run(w, "git", &["commit", "-q", "-m", "c2"]).unwrap();
+        let c2 = run(w, "git", &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(dir.join("sub").join("新文件.txt"), "目录新增\n").unwrap();
+        std::fs::remove_file(dir.join("del.txt")).unwrap();
+        run(w, "git", &["add", "-A"]).unwrap();
+        run(w, "git", &["commit", "-q", "-m", "c3"]).unwrap();
+
+        // c1~latest：a.rs(最新动作 M)、b.txt(A)、del.txt(D)、sub/新文件.txt(A)
+        let items = range_changes(w, "git", &c1, "latest").unwrap();
+        let pairs: Vec<(String, String)> = items.iter().map(|i| (i.action.clone(), i.path.clone())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("M".into(), "a.rs".into()),
+                ("A".into(), "b.txt".into()),
+                ("D".into(), "del.txt".into()),
+                ("A".into(), "sub/新文件.txt".into()),
+            ]
+        );
+        // 短哈希前缀匹配
+        let short = &c1[..8];
+        let items_short = range_changes(w, "git", short, &c2).unwrap();
+        assert_eq!(items_short.len(), 3, "c1~c2 闭区间含 a.rs / b.txt / del.txt（c1 的 A）");
+        assert!(items_short.iter().any(|i| i.path == "del.txt" && i.action == "A"));
+        assert!(!items_short.iter().any(|i| i.path == "sub/新文件.txt"), "c3 的变更不在 c1~c2 内");
+        // 区间写反自动纠正：c2(新) ~ c1(旧) 等价 c1~c2
+        let items_rev = range_changes(w, "git", &c2, &c1).unwrap();
+        assert_eq!(items_rev.len(), items_short.len(), "起止传反应自动纠正");
+
+        // 导出变更文件包
+        let dest = dir.join("导出包");
+        let summary = export_files(w, "git", "demo", &c1, "latest", &dest).unwrap();
+        println!("{summary}");
+        assert!(dest.join("a.rs").is_file());
+        assert!(dest.join("sub").join("新文件.txt").is_file());
+        assert!(dest.join("b.txt").is_file());
+        assert!(!dest.join("del.txt").exists(), "已删除文件不应出现在导出包");
+        let manifest = std::fs::read_to_string(dest.join("变更清单.txt")).unwrap();
+        assert!(manifest.contains("sub/新文件.txt"));
+        assert!(manifest.contains("已删除（未包含）"));
+
+        // 导出补丁包 zip（手工解析本地头文件名验证内容）
+        let zip_path = dir.join("补丁.zip");
+        let psum = export_patch(w, "git", "demo", &c1, "latest", &zip_path).unwrap();
+        println!("{psum}");
+        let raw = std::fs::read(&zip_path).unwrap();
+        assert!(raw.windows(5).any(|s| s == b"b.txt"), "zip 内应含 b.txt");
+        assert!(raw.windows(4).any(|s| s == b"sub/"), "zip 内应含 sub/ 目录路径");
+        let manifest_bytes = "变更清单".as_bytes().to_vec();
+        assert!(raw.windows(manifest_bytes.len()).any(|s| s == manifest_bytes.as_slice()), "zip 内应含变更清单");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3,7 +3,8 @@
     <span v-if="info?.vcs" class="vcs-badge" style="margin-left: 8px">{{ info.vcs.toUpperCase() }}</span>
     <div class="vcs-body" style="max-height: 420px; overflow-y: auto; margin-top: 8px">
       <div v-if="!changes.length" class="ph-empty">{{ hint }}</div>
-      <div v-for="(f, i) in changes" :key="i" class="commit-file">
+      <div v-for="(f, i) in changes" :key="i" class="commit-file clickable" title="点击查看该文件与基线的差异"
+           @click="openDiff(f)">
         <span class="chg-act-badge" :class="chgActCls(f.action)">{{ f.action }}</span>
         <span class="chg-path">{{ f.path }}</span>
       </div>
@@ -43,5 +44,10 @@ async function load() {
     changes.value = [];
     hint.value = String(e);
   }
+}
+
+// 点击文件行：查看与基线的差异
+function openDiff(f) {
+  Object.assign(modals.vcsdiff, { pid: m.pid, rev: null, path: f.path, action: f.action, visible: true });
 }
 </script>

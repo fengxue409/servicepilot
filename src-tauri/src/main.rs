@@ -1021,6 +1021,27 @@ async fn vcs_status(state: tauri::State<'_, AppState>, proj: String) -> Result<V
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
+/// 单文件差异文本：rev 为空 → 待提交变更 vs 基线；rev 非空 → 该提交内该文件差异
+#[tauri::command]
+async fn vcs_diff(
+    state: tauri::State<'_, AppState>,
+    proj: String,
+    rev: Option<String>,
+    path: String,
+    action: Option<String>,
+) -> Result<String, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        servicepilot::vcs::diff(std::path::Path::new(&dir), &vcs, rev.as_deref(), &path, action.as_deref().unwrap_or(""))
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
 /// 忽略文件在线编辑：读取（文件不存在返回空内容）
 #[derive(Serialize)]
 struct VcsIgnoreDto {
@@ -1110,6 +1131,69 @@ async fn vcs_commit(
             }
         };
         servicepilot::vcs::commit(std::path::Path::new(&dir), &vcs, &files, &message, push)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 区间导出：目标目录为空时默认导出到「桌面\ServicePilot导出\<项目>-<起>~<止>-<时间戳>」
+fn export_default_dir(proj: &str, start: &str, end: &str, zip: bool) -> std::path::PathBuf {
+    let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+    let mut dir = std::path::PathBuf::from(base).join("Desktop").join("ServicePilot导出");
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    if zip {
+        dir.push(format!("{proj}-{start}~{end}-{ts}.zip"));
+    } else {
+        dir.push(format!("{proj}-{start}~{end}-{ts}"));
+    }
+    dir
+}
+
+/// 区间导出变更文件包（按目录结构拷出 + 变更清单.txt）。两种 VCS 行为一致。
+#[tauri::command]
+async fn vcs_export_files(
+    state: tauri::State<'_, AppState>,
+    proj: String,
+    start: String,
+    end: String,
+    dest: Option<String>,
+) -> Result<String, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        let dest = match dest.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => std::path::PathBuf::from(d),
+            None => export_default_dir(&proj, start.trim(), end.trim(), false),
+        };
+        servicepilot::vcs::export_files(std::path::Path::new(&dir), &vcs, &proj, start.trim(), end.trim(), &dest)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+/// 区间导出补丁包 zip（变更文件按目录结构 + 变更清单）。两种 VCS 行为一致。
+#[tauri::command]
+async fn vcs_export_patch(
+    state: tauri::State<'_, AppState>,
+    proj: String,
+    start: String,
+    end: String,
+    dest: Option<String>,
+) -> Result<String, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, vcs) = {
+            let store = store.lock().unwrap();
+            vcs_dir_of(&store, &proj)?
+        };
+        let dest = match dest.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => std::path::PathBuf::from(d),
+            None => export_default_dir(&proj, start.trim(), end.trim(), true),
+        };
+        servicepilot::vcs::export_patch(std::path::Path::new(&dir), &vcs, &proj, start.trim(), end.trim(), &dest)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -1706,7 +1790,10 @@ fn main() {
             vcs_info,
             vcs_log,
             vcs_status,
+            vcs_diff,
             vcs_commit,
+            vcs_export_files,
+            vcs_export_patch,
             get_settings,
             set_settings,
             ui_heartbeat,
