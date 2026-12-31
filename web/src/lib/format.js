@@ -21,6 +21,33 @@ export function fmtSize(n) {
   return `${(n / 1048576).toFixed(1)} MB`;
 }
 
+/* 左下角更新面板视图模型（纯函数）：
+   - 已暂存：deferred → 下次启动生效提示；否则 → 下载完成重启提示
+   - 下载/解压中：显示进度条（total 未知时 pct=null 走不确定态）
+   - 其他：null（不显示面板） */
+export function updPanelState({ stagedVer, deferred, busy, latest, progress }) {
+  if (stagedVer) {
+    return deferred
+      ? { kind: "deferred", ver: stagedVer, title: `v${stagedVer} 将在下次启动时生效` }
+      : { kind: "ready", ver: stagedVer, title: `新版本 v${stagedVer} 已下载完成` };
+  }
+  const p = progress || {};
+  const active = p.phase === "download" || p.phase === "extract";
+  if (!active && !busy) return null;
+  const ver = latest ? ` v${latest}` : "";
+  const src = p.source ? ` · ${p.source}` : "";
+  if (p.phase === "extract") {
+    return { kind: "downloading", phase: "extract", title: `正在解压新版本${ver}…`, pct: null, sub: `安装包下载完成，正在解压${src}` };
+  }
+  const total = Number(p.total) || 0;
+  const got = Number(p.downloaded) || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : null;
+  const sub = pct !== null
+    ? `${fmtSize(got)} / ${fmtSize(total)}${src}`
+    : got > 0 ? `已下载 ${fmtSize(got)}${src}` : "正在连接更新源…";
+  return { kind: "downloading", phase: "download", title: `正在下载新版本${ver}`, pct, sub };
+}
+
 export function fmtMtime(sec) {
   if (sec == null) return "—";
   const d = new Date(sec * 1000);

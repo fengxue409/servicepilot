@@ -518,13 +518,44 @@ body {
 .upd-check:hover { background: var(--sp-bg-hover); color: var(--sp-ink-1); }
 .upd-check.loading { animation: sp-spin 0.9s linear infinite; }
 .upd-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--sp-run); display: inline-block; }
-.upd-ready {
-  margin: 8px 12px; padding: 8px 10px; border-radius: var(--sp-radius-md); cursor: pointer;
+/* 左下角更新面板：下载进度 / 下载完成重启提示 / 已取消（下次启动生效）提示 */
+.upd-panel {
+  margin: 8px 12px; padding: 9px 10px; border-radius: var(--sp-radius-md);
   background: var(--sp-run-tint); border: 1px solid color-mix(in srgb, var(--sp-run) 26%, transparent);
-  color: var(--sp-run); font-size: var(--sp-text-sm); display: flex; gap: 6px; align-items: center;
-  transition: background var(--sp-dur) var(--sp-ease);
+  color: var(--sp-ink-1); font-size: var(--sp-text-xs);
+  display: flex; flex-direction: column; gap: 6px;
 }
-.upd-ready:hover { background: color-mix(in srgb, var(--sp-run) 18%, transparent); }
+.upd-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.upd-ico { flex: none; display: inline-flex; color: var(--sp-run); }
+.upd-title {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--sp-text-sm); font-weight: 500; color: var(--sp-ink-1);
+}
+.upd-pct { flex: none; color: var(--sp-run); font-weight: 600; font-variant-numeric: tabular-nums; }
+.upd-bar {
+  height: 5px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--sp-run) 16%, transparent);
+}
+.upd-bar-fill { height: 100%; border-radius: inherit; background: var(--sp-run); transition: width 0.25s ease; }
+.upd-bar.indet .upd-bar-fill { animation: sp-upd-slide 1.1s ease-in-out infinite; }
+@keyframes sp-upd-slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(320%); } }
+.upd-sub { color: var(--sp-ink-3); font-size: var(--sp-text-xs); line-height: 1.45; overflow-wrap: anywhere; }
+.upd-acts { display: flex; gap: 6px; margin-top: 2px; }
+.upd-btn {
+  flex: 1; border: 1px solid color-mix(in srgb, var(--sp-run) 32%, transparent);
+  background: transparent; color: var(--sp-ink-2); border-radius: var(--sp-radius-sm);
+  padding: 4px 6px; font-size: var(--sp-text-xs); cursor: pointer;
+  transition: background var(--sp-dur) var(--sp-ease), color var(--sp-dur) var(--sp-ease);
+}
+.upd-btn:hover { background: color-mix(in srgb, var(--sp-run) 14%, transparent); color: var(--sp-ink-1); }
+.upd-btn.primary { background: var(--sp-run); border-color: var(--sp-run); color: #fff; font-weight: 600; }
+.upd-btn.primary:hover { filter: brightness(1.08); color: #fff; }
+.upd-head-link { cursor: pointer; }
+.upd-head-link:hover .upd-title { color: var(--sp-run); }
+.upd-panel.upd-deferred { background: var(--sp-bg-hover); border-color: var(--sp-hairline); }
+.upd-panel.upd-deferred .upd-ico { color: var(--sp-ink-2); }
+.upd-panel.upd-deferred .upd-title { color: var(--sp-ink-2); font-weight: 400; }
+.upd-panel.upd-deferred .upd-head-link:hover .upd-title { color: var(--sp-run); }
 
 /* ---- 顶栏：窄屏导航开关 + 标签条（玻璃条，与侧栏同一材质） ---- */
 .sp-topbar {

@@ -4,7 +4,7 @@ import { spCollapseLines } from "../src/lib/logcollapse.js";
 import { spLineClass } from "../src/lib/loglevel.js";
 import { ansiToTokens, ansiHasVisible } from "../src/lib/ansi.js";
 import { fuzzyScore } from "../src/lib/fuzzy.js";
-import { stateText, fmtUptime } from "../src/lib/format.js";
+import { stateText, fmtUptime, updPanelState } from "../src/lib/format.js";
 
 let pass = 0, fail = 0;
 function eq(name, actual, expected) {
@@ -58,6 +58,28 @@ eq("状态:运行中", stateText({ state: "running" }), "运行中");
 eq("状态:已退出含码", stateText({ state: "exited", exit_code: 1 }), "已退出(1)");
 eq("状态:构建中", stateText({ state: "stopped", phase: "building" }), "构建中");
 eq("时长:hh:mm:ss", fmtUptime(3661), "01:01:01");
+
+// ---- 左下角更新面板视图模型 ----
+{
+  const base = { stagedVer: null, deferred: false, busy: false, latest: "1.0.24", progress: null };
+  eq("更新面板:空闲不显示", updPanelState({ ...base, progress: { phase: "idle" } }), null);
+  const dl = updPanelState({ ...base, busy: true, progress: { phase: "download", downloaded: 26214400, total: 52428800, source: "官方 GitHub" } });
+  eq("更新面板:下载中标题", dl.title, "正在下载新版本 v1.0.24");
+  eq("更新面板:下载中百分比", dl.pct, 50);
+  eq("更新面板:下载中明细", dl.sub, "25.0 MB / 50.0 MB · 官方 GitHub");
+  const dlUnknown = updPanelState({ ...base, busy: true, progress: { phase: "download", downloaded: 1048576, total: 0, source: "" } });
+  eq("更新面板:总大小未知走不确定态", dlUnknown.pct, null);
+  eq("更新面板:总大小未知明细", dlUnknown.sub, "已下载 1.0 MB");
+  const ext = updPanelState({ ...base, busy: true, progress: { phase: "extract", downloaded: 0, total: 0, source: "官方 GitHub" } });
+  eq("更新面板:解压阶段", ext.phase, "extract");
+  const busyOnly = updPanelState({ ...base, busy: true, progress: null });
+  eq("更新面板:刚触发尚无进度", busyOnly.kind, "downloading");
+  eq("更新面板:刚触发百分比", busyOnly.pct, null);
+  const ready = updPanelState({ ...base, stagedVer: "1.0.24" });
+  eq("更新面板:下载完成提示重启", [ready.kind, ready.title], ["ready", "新版本 v1.0.24 已下载完成"]);
+  const def = updPanelState({ ...base, stagedVer: "1.0.24", deferred: true });
+  eq("更新面板:取消后提示下次启动生效", [def.kind, def.title], ["deferred", "v1.0.24 将在下次启动时生效"]);
+}
 
 // ---- 常用命令安全收录 ----
 import { isSafeCmd } from "../src/stores/termhist.js";

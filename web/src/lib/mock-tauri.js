@@ -153,8 +153,42 @@ export function installMock() {
             };
           }
           case "list_ports": return PORTS;
-          case "update_staged": return null;
-          case "check_update": return { has_update: false, latest: "1.0.17", current: "1.0.18-dev", notes: "" };
+          case "update_staged": return globalThis.__spStagedVer || null;
+          case "check_update": {
+            const u = globalThis.__spMockUpdate;
+            if (u && u.has_update) {
+              return { has_update: true, latest: u.latest || "1.0.24", current: "1.0.18-dev", notes: "mock 更新说明", size: u.size ?? 50 * 1024 * 1024, source: "官方 GitHub" };
+            }
+            return { has_update: false, latest: "1.0.17", current: "1.0.18-dev", notes: "" };
+          }
+          case "update_progress":
+            return globalThis.__spMockUpdateProg || { phase: "idle", downloaded: 0, total: 0, error: "", source: "" };
+          case "prepare_update": {
+            // 预览可设 globalThis.__spMockUpdate = { has_update: true, latest, ms } 模拟下载进度
+            const u = globalThis.__spMockUpdate;
+            if (!u || !u.has_update) throw new Error("mock: 未配置更新");
+            const total = u.size ?? 50 * 1024 * 1024;
+            const t0 = Date.now();
+            return new Promise((resolve) => {
+              const timer = setInterval(() => {
+                const k = Math.min(1, (Date.now() - t0) / (u.ms || 3000));
+                globalThis.__spMockUpdateProg = {
+                  phase: k >= 1 ? "ready" : "download",
+                  downloaded: Math.round(total * k),
+                  total,
+                  error: "",
+                  source: "官方 GitHub",
+                };
+                if (k >= 1) {
+                  clearInterval(timer);
+                  globalThis.__spStagedVer = u.latest || "1.0.24";
+                  resolve(globalThis.__spStagedVer);
+                }
+              }, 100);
+            });
+          }
+          case "apply_update": return null;
+          case "defer_update": return null;
           case "svc_start": case "svc_stop": case "svc_restart": return "mock 完成";
           // 反向代理命令 mock（数据形状与 ProxyPage 的消费契约一致）
           case "proxy_listeners": {

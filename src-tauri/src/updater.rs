@@ -528,6 +528,22 @@ pub fn staged_version(stage: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// 用户取消立即重启时写入的延后标记：即使关闭了「下次启动自动生效」设置，
+/// 也保证这次暂存的更新在下次启动时生效
+const DEFER_MARK: &str = "defer";
+
+pub fn mark_deferred(stage: &Path) -> Result<(), String> {
+    if staged_version(stage).is_none() {
+        return Err("暂存目录中没有待生效的新版本".into());
+    }
+    std::fs::create_dir_all(stage).map_err(|e| e.to_string())?;
+    std::fs::write(stage.join(DEFER_MARK), "1").map_err(|e| format!("写入延后标记失败: {e}"))
+}
+
+pub fn is_deferred(stage: &Path) -> bool {
+    stage.join(DEFER_MARK).exists()
+}
+
 /// 预下载：下载安装包 → 解压 → 暂存新程序到 <data>/update/（不交换不重启）。
 /// 成功返回新版本号并把进度置 ready，前端轮询到后提示用户重启替换。
 pub fn prepare(stage: &Path, cur_ver: &str, pref: &str, mirror: &str) -> Result<String, String> {
@@ -557,6 +573,8 @@ fn prepare_inner(stage: &Path, cur_ver: &str, pref: &str, mirror: &str) -> Resul
         let _ = std::fs::remove_dir_all(stage); // 旧暂存落后于最新，清掉重下
     }
     std::fs::create_dir_all(stage).map_err(|e| e.to_string())?;
+    // 新一轮下载对应新的版本：旧的延后标记随之失效
+    let _ = std::fs::remove_file(stage.join(DEFER_MARK));
     set_progress("download", 0, rel.size);
     set_source(&rel.source);
     let zip = stage.join("update.zip");
@@ -717,6 +735,22 @@ mod tests {
         assert!(!is_newer("garbage", "v1.0.2"), "解析失败宁可不报");
         assert!(is_newer("v1.1.0", "v1.0.9"));
         assert!(is_newer("v2.0.0", "v1.9.9"));
+    }
+
+    #[test]
+    fn defer_marker_roundtrip() {
+        let stage = std::env::temp_dir().join(format!("sp-upd-defer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        // 无暂存版本时不能写延后标记
+        assert!(mark_deferred(&stage).is_err());
+        assert!(!is_deferred(&stage));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("version.txt"), "v1.2.3").unwrap();
+        assert!(!is_deferred(&stage));
+        mark_deferred(&stage).unwrap();
+        assert!(is_deferred(&stage), "取消重启后应写入延后标记");
+        assert_eq!(staged_version(&stage).as_deref(), Some("1.2.3"), "标记不能覆盖暂存版本号");
+        let _ = std::fs::remove_dir_all(&stage);
     }
 
     #[test]

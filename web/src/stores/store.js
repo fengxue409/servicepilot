@@ -44,7 +44,9 @@ export const store = reactive({
   latestUpdate: null,
   upgradeBusy: false,
   upgradeError: null,
+  upgradeProgress: null, // update_progress 快照（下载/解压中左下角展示）
   stagedVer: null,
+  upgradeDeferred: false, // 用户取消立即重启，暂存版本改为下次启动生效
   bgPoll: null,
 
   // 崩溃/状态迁移去重
@@ -523,6 +525,17 @@ function setUpdDot() {} // 红点由组件从 store.latestUpdate/stagedVer 推�
 
 export function showReadyBar(ver) {
   store.stagedVer = ver;
+  store.upgradeDeferred = false;
+  store.upgradeProgress = null;
+}
+
+// 用户取消立即重启：写入后端延后标记，保证下次启动时自动替换生效
+export function deferStagedUpdate() {
+  if (!store.stagedVer) return;
+  store.upgradeDeferred = true;
+  store.upgradeProgress = null;
+  invoke("defer_update").catch((e) => toast(`保存下次启动生效标记失败: ${e}`, true));
+  toast("已取消重启，新版本将在下次启动时生效", false);
 }
 
 async function applyStaged() {
@@ -538,17 +551,30 @@ async function applyStaged() {
 export function startBgPrepare() {
   if (store.upgradeBusy || store.stagedVer) return;
   store.upgradeBusy = true;
+  store.upgradeProgress = {
+    phase: "download",
+    downloaded: 0,
+    total: store.latestUpdate?.size || 0,
+    error: "",
+    source: "",
+  };
   const poll = setInterval(async () => {
     const p = await invoke("update_progress").catch(() => null);
-    if (p) upgradeProgressHandler?.(p);
+    if (p) {
+      store.upgradeProgress = p;
+      upgradeProgressHandler?.(p);
+    }
   }, 600);
   store.bgPoll = poll;
   invoke("prepare_update")
     .then((v) => {
       showReadyBar(v);
-      toast(`新版本 v${v} 已下载完成，点击左下角「重启替换」生效`, false);
+      toast(`新版本 v${v} 已下载完成，可立即重启生效；取消则下次启动生效`, false);
     })
-    .catch(() => {})
+    .catch((e) => {
+      store.upgradeProgress = null;
+      toast(`更新下载失败: ${e}`, true);
+    })
     .finally(() => {
       clearInterval(poll);
       store.bgPoll = null;
@@ -585,10 +611,18 @@ export async function upgradeNow() {
   if (store.stagedVer) return applyStaged();
   if (!store.latestUpdate?.has_update) return;
   store.upgradeBusy = true;
+  store.upgradeProgress = {
+    phase: "download",
+    downloaded: 0,
+    total: store.latestUpdate?.size || 0,
+    error: "",
+    source: "",
+  };
   toast("正在下载并更新，完成后应用将自动重启替换…", false);
   const poll = setInterval(async () => {
     try {
       const p = await invoke("update_progress");
+      store.upgradeProgress = p;
       upgradeProgressHandler?.(p);
       if (p.phase === "ready") {
         clearInterval(poll);
@@ -597,6 +631,7 @@ export async function upgradeNow() {
       } else if (p.phase === "failed") {
         clearInterval(poll);
         store.upgradeBusy = false;
+        store.upgradeProgress = null;
         store.upgradeError = p.error || "更新失败";
       }
     } catch (_) { /* 替换重启瞬间 invoke 会失败 */ }
@@ -605,6 +640,7 @@ export async function upgradeNow() {
     await invoke("prepare_update");
   } catch (err) {
     clearInterval(poll);
+    store.upgradeProgress = null;
     if (!store.stagedVer) {
       store.upgradeBusy = false;
       store.upgradeError = `更新失败：${err}`;

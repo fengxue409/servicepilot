@@ -1621,11 +1621,13 @@ fn main() {
     gitbash::set_manual(&cfg.git_bash_path);
     // 其他终端路径配置：启动即生效
     termpath::set_all(&cfg.term_paths);
-    // 「下次启动自动生效」：暂存目录里有比当前新的版本且开关开启 → 原地交换后
-    // 拉起新实例退出本进程（与 apply_update 命令同一套交换逻辑）。此刻尚未建窗口/
-    // 托盘/单实例互斥体，新实例可无冲突接力。失败不阻塞启动，暂存保留待手动替换。
-    if cfg.update_auto_apply {
-        let stage = data_dir.join("update");
+    // 「下次启动自动生效」：暂存目录里有比当前新的版本且（开关开启，或用户曾取消
+    // 立即重启而写入延后标记）→ 原地交换后拉起新实例退出本进程（与 apply_update
+    // 命令同一套交换逻辑）。此刻尚未建窗口/托盘/单实例互斥体，新实例可无冲突接力。
+    // 失败不阻塞启动，暂存保留待手动替换。
+    let stage_dir = data_dir.join("update");
+    if cfg.update_auto_apply || updater::is_deferred(&stage_dir) {
+        let stage = stage_dir;
         if let Some(v) = updater::staged_version(&stage) {
             if updater::is_newer(&v, env!("CARGO_PKG_VERSION")) {
                 match updater::apply(&stage) {
@@ -1857,6 +1859,7 @@ fn main() {
             check_update,
             prepare_update,
             apply_update,
+            defer_update,
             update_staged,
             update_progress,
             vcs_ignore_read,
@@ -2196,6 +2199,12 @@ fn apply_update(app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<
 #[tauri::command]
 fn update_staged(state: tauri::State<AppState>) -> Option<String> {
     updater::staged_version(&state.data_dir.join("update"))
+}
+
+/// 用户取消立即重启：标记暂存更新为「下次启动生效」
+#[tauri::command]
+fn defer_update(state: tauri::State<AppState>) -> Result<(), String> {
+    updater::mark_deferred(&state.data_dir.join("update"))
 }
 
 /// 更新进度快照（前端 400ms 轮询；phase 见 updater::UpdateProgress）

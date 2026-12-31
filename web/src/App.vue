@@ -29,14 +29,41 @@
       </div>
       <SidebarTree />
       <transition name="fade">
-        <div v-if="store.stagedVer" class="upd-ready" @click="applyStagedClick"
-             title="点击重启应用并替换为新版本（运行中的服务不受影响）">
-          <span><SpIcon name="arrow-up" :size="13" /></span><span>{{ stagedText }}</span>
+        <div v-if="updPanel" class="upd-panel" :class="`upd-${updPanel.kind}`">
+          <template v-if="updPanel.kind === 'downloading'">
+            <div class="upd-head">
+              <span class="upd-ico"><SpIcon name="arrow-up" :size="13" /></span>
+              <span class="upd-title" :title="updPanel.title">{{ updPanel.title }}</span>
+              <span v-if="updPanel.pct !== null" class="upd-pct">{{ updPanel.pct }}%</span>
+            </div>
+            <div class="upd-bar" :class="{ indet: updPanel.pct === null }">
+              <div class="upd-bar-fill" :style="{ width: (updPanel.pct === null ? 35 : updPanel.pct) + '%' }"></div>
+            </div>
+            <div class="upd-sub">{{ updPanel.sub }}</div>
+          </template>
+          <template v-else-if="updPanel.kind === 'ready'">
+            <div class="upd-head">
+              <span class="upd-ico"><SpIcon name="arrow-up" :size="13" /></span>
+              <span class="upd-title">{{ updPanel.title }}</span>
+            </div>
+            <div class="upd-sub">重启应用即可生效，运行中的服务不受影响；取消则下次启动时生效</div>
+            <div class="upd-acts">
+              <button class="upd-btn primary" @click="applyStagedClick">立即重启</button>
+              <button class="upd-btn" @click="deferStagedUpdate">取消</button>
+            </div>
+          </template>
+          <template v-else>
+            <div class="upd-head upd-head-link" @click="applyStagedClick"
+                 title="将在下次启动时生效；点击可立即重启">
+              <span class="upd-ico"><SpIcon name="arrow-up" :size="13" /></span>
+              <span class="upd-title" :title="updPanel.title">{{ updPanel.title }}</span>
+            </div>
+          </template>
         </div>
       </transition>
       <div class="sp-side-foot" title="版本信息">
         <span>ServicePilot v{{ store.version || "…" }}</span>
-        <em v-if="hasUpdate" class="upd-dot" title="发现新版本"></em>
+        <em v-if="hasUpdate && !store.stagedVer" class="upd-dot" title="发现新版本"></em>
         <span style="flex: 1"></span>
         <button class="upd-check" title="GitHub 仓库（源码 / 发布 / 问题反馈）" @click="openRepo"><SpIcon name="github" :size="13" /></button>
         <button class="upd-check" :class="{ loading: checking }" title="检查更新" @click="checkUpdate"><SpIcon name="refresh" :size="12" /></button>
@@ -109,8 +136,9 @@ import {
   store, modals, refresh, setupHotkeys, setupWebViewWatchdog, pollLog,
   applyTheme, applyLogFont, openServiceTab, openProjectTab, onVersionClick,
   startBgPrepare, showReadyBar, confirmBox, bindTermHooks, bindCloseTermSession,
-  bindUpgradeProgress, toast,
+  bindUpgradeProgress, toast, deferStagedUpdate,
 } from "./stores/store.js";
+import { updPanelState } from "./lib/format.js";
 import {
   pollTerm, newSession, openProjectTerminal, closeTermSessionFor,
   selectTermSession, bindTabLookup,
@@ -174,8 +202,15 @@ function winResize(edge) {
   invoke("window_start_resize", { edge }).catch(() => {});
 }
 
-const stagedText = computed(() =>
-  store.stagedVer ? `新版本 v${store.stagedVer} 已就绪，点击重启替换` : "",
+// 左下角更新面板：下载进度 / 下载完成重启提示 / 已取消（下次启动生效）提示
+const updPanel = computed(() =>
+  updPanelState({
+    stagedVer: store.stagedVer,
+    deferred: store.upgradeDeferred,
+    busy: store.upgradeBusy,
+    latest: store.latestUpdate?.latest,
+    progress: store.upgradeProgress,
+  }),
 );
 
 // 卡片放大（ZoomHost 逻辑并入 App：provide 注册放大的卡片 el）

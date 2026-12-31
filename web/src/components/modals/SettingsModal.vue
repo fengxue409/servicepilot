@@ -145,7 +145,7 @@
         <div class="set-row">
           <div class="set-info">
             <div class="set-name">新版本下次启动自动生效</div>
-            <div class="set-desc">新版本下载就绪后：开启 = 下次启动自动替换并重启；关闭 = 只在左下角提示，由你手动点击替换。下载过程两种模式都一样自动</div>
+            <div class="set-desc">新版本下载就绪后：开启 = 下次启动自动替换并重启；关闭 = 只在左下角提示，由你手动点击替换。下载过程两种模式都一样自动；在左下角点「取消」则总是顺延到下次启动生效</div>
           </div>
           <a-switch :model-value="s.update_auto_apply !== false" @change="(v) => save({ update_auto_apply: v })" />
         </div>
@@ -355,7 +355,7 @@ async function onMirrorChange() {
 
 const updDesc = computed(() => {
   const u = store.latestUpdate;
-  if (!u) return "发现新版本会自动后台下载，就绪后左下角提示重启替换";
+  if (!u) return "发现新版本会自动后台下载，左下角显示进度，完成后提示重启生效";
   return u.has_update
     ? `发现新版本 v${u.latest}（当前 v${u.current}，来自 ${u.source}）`
     : `当前版本 v${u.current} 已是最新（来自 ${u.source}）`;
