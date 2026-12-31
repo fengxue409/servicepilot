@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "servicepilot"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "chrono",
  "encoding_rs",
@@ -3470,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "servicepilot-tauri"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "chrono",
  "portable-pty",
