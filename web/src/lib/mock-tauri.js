@@ -103,8 +103,8 @@ export function installMock() {
             const p = PROJECTS.find((x) => x.id === args.proj);
             return { vcs: p?.workdir ? "git" : "", workdir: p?.workdir || "", branch: "main" };
           }
-          case "vcs_log": return COMMITS;
-          case "vcs_status": return CHANGES;
+          case "vcs_log": return typeof globalThis.__spVcsLog === "function" ? globalThis.__spVcsLog() : COMMITS;
+          case "vcs_status": return typeof globalThis.__spVcsStatus === "function" ? globalThis.__spVcsStatus() : CHANGES;
           case "vcs_export_files":
           case "vcs_export_patch":
             return `mock ${args.dest ? String(args.dest) : "桌面\\\\ServicePilot导出\\\\mock"}（${args.start?.slice(0, 6)} ~ ${args.end === "latest" ? "最新" : args.end?.slice(0, 6)}）`;

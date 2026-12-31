@@ -26,12 +26,12 @@
         <div ref="commitsCard" class="ph-card">
           <div class="ph-card-head">
             <span>提交历史</span>
-            <a-button size="mini" @click="loadCommits" title="重新加载提交历史">刷新</a-button>
+            <a-button size="mini" @click="loadCommits()" title="重新加载提交历史（每 5 秒自动刷新）">刷新</a-button>
             <a-button size="mini" @click="zoomCardTo(commitsCard)" title="放大 / 还原（Esc 也可还原）">⛶</a-button>
           </div>
           <div class="ph-body ph-commits">
             <div v-if="!commits.length" class="ph-empty">{{ commitsHint }}</div>
-            <div v-for="(c, i) in commits" :key="i" class="commit">
+            <div v-for="(c, i) in commits" :key="c.revision || i" class="commit">
               <div class="commit-head">
                 <span class="commit-rev">{{ c.revision.slice(0, 8) }}</span>
                 <span class="commit-author">{{ c.author }}</span>
@@ -60,7 +60,7 @@
               {{ chgView === "tree" ? "列表" : "树形" }}
             </a-button>
             <a-button size="mini" @click="openIgnore" title="查看 / 编辑忽略规则文件">忽略规则</a-button>
-            <a-button size="mini" @click="loadChanges" title="重新加载变更列表">刷新</a-button>
+            <a-button size="mini" @click="loadChanges()" title="重新加载变更列表（每 5 秒自动刷新）">刷新</a-button>
             <a-button size="mini" @click="zoomCardTo(changesCard)" title="放大 / 还原（Esc 也可还原）">⛶</a-button>
           </div>
           <div class="ph-body ph-changes">
@@ -185,7 +185,7 @@
 </template>
 
 <script setup>
-import { computed, inject, onMounted, reactive, ref, watch } from "vue";
+import { computed, inject, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { invoke } from "../lib/ipc.js";
 import SpIcon from "./SpIcon.vue";
 import {
@@ -230,16 +230,43 @@ function openDiff(rev, f) {
   Object.assign(modals.vcsdiff, { pid: props.tab.pid, rev, path: f.path, action: f.action, visible: true });
 }
 
-async function loadCommits() {
-  commitsHint.value = "加载中…";
+const commitSig = (list) => (list || []).map((c) => `${c.revision}\u0000${c.message}`).join("\u0001");
+const changeSig = (list) => (list || []).map((f) => `${f.path}\u0000${f.action}`).join("\u0001");
+
+function applyCommits(list) {
+  const next = Array.isArray(list) ? list : [];
+  // 内容未变不替换数组：周期刷新零重渲染，提交文件的折叠状态也保持不变
+  if (commitSig(commits.value) !== commitSig(next)) commits.value = next;
+  commitsHint.value = next.length ? "" : "仓库还没有提交记录";
+}
+
+function applyChanges(list) {
+  const next = Array.isArray(list) ? list : [];
+  // 勾选状态保留：只剔除已提交 / 已消失的路径，不打断正在进行的勾选
+  const alive = new Set(next.map((f) => f.path));
+  for (const p of [...sel]) if (!alive.has(p)) sel.delete(p);
+  if (changeSig(changes.value) !== changeSig(next)) changes.value = next;
+  changesHint.value = next.length ? "" : "工作区干净，没有待提交的变更";
+}
+
+async function loadCommits(silent = false) {
+  if (!silent) commitsHint.value = "加载中…";
   try {
     const info = await invoke("vcs_info", { proj: props.tab.pid });
     vcsInfo.value = info;
-    if (!info.workdir) return (commitsHint.value = "项目未绑定工作空间，可在「编辑项目」中绑定后查看");
-    if (!info.vcs) return (commitsHint.value = "工作目录未检测到 Git/SVN 仓库（.git 或 .svn）");
-    commits.value = await invoke("vcs_log", { proj: props.tab.pid, limit: 10 });
-    if (!commits.value.length) commitsHint.value = "仓库还没有提交记录";
+    if (!info.workdir) {
+      commits.value = [];
+      commitsHint.value = "项目未绑定工作空间，可在「编辑项目」中绑定后查看";
+      return;
+    }
+    if (!info.vcs) {
+      commits.value = [];
+      commitsHint.value = "工作目录未检测到 Git/SVN 仓库（.git 或 .svn）";
+      return;
+    }
+    applyCommits(await invoke("vcs_log", { proj: props.tab.pid, limit: 10 }));
   } catch (e) {
+    if (silent) return; // 自动刷新失败静默，保留上次成功数据
     commits.value = [];
     commitsHint.value = String(e);
   }
@@ -249,7 +276,12 @@ async function loadCommits() {
 const changes = ref([]);
 const changesHint = ref("加载中…");
 const sel = reactive(new Set());
-const chgView = ref("list");
+// 变更视图模式（list / tree）持久化到本地，下次打开沿用上次选择
+const CHG_VIEW_KEY = "sp-chg-view";
+function readChgView() {
+  try { return localStorage.getItem(CHG_VIEW_KEY) === "tree" ? "tree" : "list"; } catch (_) { return "list"; }
+}
+const chgView = ref(readChgView());
 const collapsed = reactive(new Map());
 const commitMsg = ref("");
 const committing = ref(false);
@@ -321,22 +353,83 @@ function onDirCheck(all, e) {
 }
 function toggleView() {
   chgView.value = chgView.value === "tree" ? "list" : "tree";
+  try { localStorage.setItem(CHG_VIEW_KEY, chgView.value); } catch (_) {}
 }
 
-async function loadChanges() {
-  changesHint.value = "加载中…";
+async function loadChanges(silent = false) {
+  if (!silent) changesHint.value = "加载中…";
   try {
     const info = await invoke("vcs_info", { proj: props.tab.pid });
     vcsInfo.value = info;
-    sel.clear();
-    if (!info.workdir) return (changesHint.value = "项目未绑定工作空间，可在「编辑项目」中绑定后查看");
-    if (!info.vcs) return (changesHint.value = "工作目录未检测到 Git/SVN 仓库（.git 或 .svn）");
-    changes.value = await invoke("vcs_status", { proj: props.tab.pid });
-    if (!changes.value.length) changesHint.value = "工作区干净，没有待提交的变更";
+    if (!info.workdir) {
+      changes.value = [];
+      sel.clear();
+      changesHint.value = "项目未绑定工作空间，可在「编辑项目」中绑定后查看";
+      return;
+    }
+    if (!info.vcs) {
+      changes.value = [];
+      sel.clear();
+      changesHint.value = "工作目录未检测到 Git/SVN 仓库（.git 或 .svn）";
+      return;
+    }
+    applyChanges(await invoke("vcs_status", { proj: props.tab.pid }));
   } catch (e) {
+    if (silent) return; // 自动刷新失败静默，保留上次成功数据
     changes.value = [];
+    sel.clear();
     changesHint.value = String(e);
   }
+}
+
+// ---------------- 自动刷新（提交历史 + 待提交变更） ----------------
+const VCS_REFRESH_MS = 5000;
+let vcsTimer = null;
+let vcsRefreshing = false;
+
+function vcsPageVisible() {
+  return document.visibilityState === "visible" && store.activeTabId === props.tab.id;
+}
+
+// 周期静默刷新：一次 vcs_info 后并发拉取提交历史与待提交变更；
+// 失败静默保留上次数据，勾选 / 提交信息 / 折叠状态均不打断
+async function autoRefreshVcs() {
+  if (vcsRefreshing || !vcsPageVisible()) return;
+  vcsRefreshing = true;
+  try {
+    const info = await invoke("vcs_info", { proj: props.tab.pid });
+    vcsInfo.value = info;
+    if (!info.workdir) {
+      commits.value = [];
+      changes.value = [];
+      sel.clear();
+      commitsHint.value = "项目未绑定工作空间，可在「编辑项目」中绑定后查看";
+      changesHint.value = commitsHint.value;
+      return;
+    }
+    if (!info.vcs) {
+      commits.value = [];
+      changes.value = [];
+      sel.clear();
+      commitsHint.value = "工作目录未检测到 Git/SVN 仓库（.git 或 .svn）";
+      changesHint.value = commitsHint.value;
+      return;
+    }
+    const [log, st] = await Promise.all([
+      invoke("vcs_log", { proj: props.tab.pid, limit: 10 }),
+      invoke("vcs_status", { proj: props.tab.pid }),
+    ]);
+    applyCommits(log);
+    applyChanges(st);
+  } catch (_) {
+    /* 自动刷新失败静默：保留上次成功数据，下个周期重试 */
+  } finally {
+    vcsRefreshing = false;
+  }
+}
+
+function onVcsVisibility() {
+  if (document.visibilityState === "visible") autoRefreshVcs();
 }
 
 async function doCommit(push) {
@@ -507,9 +600,22 @@ function clearCard(card) {
   commitLog(card.buf);
 }
 
+// 切回本项目标签页时立即刷新一次（不等下一个周期）
+watch(
+  () => store.activeTabId === props.tab.id,
+  (active) => { if (active) autoRefreshVcs(); },
+);
+
 onMounted(() => {
   loadCommits();
   loadChanges();
   setTimeout(loadPorts, 400); // 错峰：避免冷启动瞬时并发突刺
+  vcsTimer = setInterval(autoRefreshVcs, VCS_REFRESH_MS);
+  document.addEventListener("visibilitychange", onVcsVisibility);
+});
+
+onUnmounted(() => {
+  if (vcsTimer) clearInterval(vcsTimer);
+  document.removeEventListener("visibilitychange", onVcsVisibility);
 });
 </script>
