@@ -27,6 +27,7 @@
             <button class="p-btn" title="克隆项目（含全部服务）" @click="projMenuAct('clone', p.id)"><SpIcon name="copy" :size="11" /></button>
             <button class="p-btn" title="编辑项目（ID/名称/备注/工作空间）" @click="projMenuAct('edit', p.id)"><SpIcon name="pencil" :size="11" /></button>
             <button class="p-btn" title="打开终端（以项目工作空间为起始目录）" @click="projMenuAct('term', p.id)"><SpIcon name="terminal" :size="11" /></button>
+            <button class="p-btn" :disabled="!p.workdir" :title="p.workdir ? '在 VS Code 中打开项目工作空间' : '未绑定工作空间，请先编辑项目配置工作目录'" @click="projMenuAct('vscode', p.id)"><SpIcon name="code" :size="11" /></button>
           </span>
         </div>
         <div v-if="p.workdir && !isCollapsed(p.id)" class="p-ws" :title="`工作空间: ${p.workdir}`"><SpIcon name="git" :size="11" /> {{ baseName(p.workdir) }}</div>
@@ -111,6 +112,7 @@ function projMenu(e, pid) {
       { key: "clone", ico: "⧉", label: "克隆项目" },
       { key: "edit", ico: "✎", label: "编辑项目" },
       { key: "term", ico: "⌨", label: "打开终端", disabled: !bound },
+      { key: "vscode", ico: "</>", label: "在 VS Code 中打开", disabled: !bound },
       { key: "proxy", ico: "⇄", label: "反向代理" },
       { sep: true },
       { key: "vcslog", ico: "⎇", label: "提交历史", disabled: !bound },

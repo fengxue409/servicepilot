@@ -482,9 +482,25 @@ export async function projAction(pid, cmd) {
   }
 }
 
+/// 在 VS Code 中打开目录（项目工作空间 / 服务工作目录）。
+/// 目录为空或不存在由后端统一校验并返回可读错误，前端 toast 提示。
+export async function openVscode(dir) {
+  const d = String(dir || "").trim();
+  if (!d) return toast("未绑定工作空间，请先在项目设置中配置工作目录", true);
+  try {
+    await invoke("open_vscode", { dir: d });
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
 export function projMenuAct(act, pid) {
   if (act === "start") return projAction(pid, "proj_start");
   if (act === "stop") return projAction(pid, "proj_stop");
+  if (act === "vscode") {
+    const proj = store.projects.find((p) => p.id === pid);
+    return openVscode(proj?.workdir);
+  }
   if (act === "clone") {
     invoke("clone_project", { id: pid, newId: null })
       .then(async (newId) => {

@@ -1856,6 +1856,7 @@ fn main() {
             app_version,
             repo_url,
             open_repo_url,
+            open_vscode,
             check_update,
             prepare_update,
             apply_update,
@@ -2144,6 +2145,167 @@ fn open_repo_url() -> Result<(), String> {
     #[cfg(not(any(windows, target_os = "macos")))]
     let opened = std::process::Command::new("xdg-open").arg(url).spawn();
     opened.map(|_| ()).map_err(|e| format!("打开仓库页面失败: {e}"))
+}
+
+/// VS Code 可执行文件候选路径（按优先级）：
+/// 环境变量 SERVICEPILOT_VSCODE_PATH 显式指定 → Windows 常见安装位置 → PATH 中的 code。
+#[cfg(windows)]
+fn vscode_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(p) = std::env::var("SERVICEPILOT_VSCODE_PATH") {
+        let p = p.trim();
+        if !p.is_empty() {
+            out.push(PathBuf::from(p));
+        }
+    }
+    // 用户级安装（%LOCALAPPDATA%\Programs\Microsoft VS Code）与系统级安装
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        out.push(PathBuf::from(base).join("Programs").join("Microsoft VS Code").join("Code.exe"));
+    }
+    for var in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        if let Ok(base) = std::env::var(var) {
+            out.push(PathBuf::from(base).join("Microsoft VS Code").join("Code.exe"));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            out.push(dir.join("code.exe"));
+            out.push(dir.join("code.cmd"));
+        }
+    }
+    out
+}
+
+/// 取第一个真实存在的候选文件（供 open_vscode 定位 VS Code；空候选/都不存在返回 None）
+#[cfg(any(windows, test))]
+fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+/// Windows 下的无窗口直启：CREATE_NO_WINDOW 隐藏 cmd 宿主黑框（Code.exe 是 GUI 进程不受影响）
+#[cfg(windows)]
+fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+}
+
+/// 经 ShellExecuteW「open」启动（等价资源管理器双击）：遵循系统提权策略，
+/// 当目标 exe 被勾选「以管理员身份运行」/清单 requireAdministrator 时由系统弹 UAC 授权。
+/// 返回值为 ShellExecuteW 结果（>32 成功）。
+#[cfg(windows)]
+fn shell_open(exe: &std::path::Path, arg: &str) -> Result<(), String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let op = wide(OsStr::new("open"));
+    let file = wide(exe.as_os_str());
+    // 目录可能含空格，作为参数整体加引号（目录已校验存在，不含双引号）
+    let params = wide(OsStr::new(&format!("\"{arg}\"")));
+    let workdir = wide(OsStr::new(arg));
+    let r = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), params.as_ptr(), workdir.as_ptr(), 1)
+    };
+    if r > 32 {
+        Ok(())
+    } else {
+        Err(match r as i32 {
+            // SE_ERR_ACCESSDENIED：多为 UAC 被取消或无权限（Code.exe 已校验存在，参数有效）
+            5 => "启动 VS Code 失败：权限不足或已取消管理员授权（该机器上 VS Code 设为以管理员身份运行，需在 UAC 提示中点「是」）".to_string(),
+            code => format!("启动 VS Code 失败（ShellExecute 错误码 {code}）"),
+        })
+    }
+}
+
+/// Windows 启动 VS Code：先无窗口直启；若目标 exe 被系统标记为需提权
+/// （os error 740 ERROR_ELEVATION_REQUIRED，如兼容性设置勾选了「以管理员身份运行」），
+/// CreateProcess 直启必然失败，退回 ShellExecute「open」由系统弹 UAC 后启动。
+#[cfg(windows)]
+fn launch_vscode(dir: &str) -> Result<(), String> {
+    let exe = first_existing(&vscode_candidates()).ok_or_else(|| {
+        "未找到 VS Code：请安装 Visual Studio Code，或把 code 加入 PATH，或用环境变量 SERVICEPILOT_VSCODE_PATH 指定 Code.exe 路径".to_string()
+    })?;
+    let ext = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "cmd" || ext == "bat" {
+        // .cmd 包装脚本需经 cmd /C 执行（argv 直传，不经 shell 拼接）
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(&exe).arg(dir);
+        return spawn_detached(&mut c)
+            .map(|_| ())
+            .map_err(|e| format!("启动 VS Code 失败: {e}"));
+    }
+    let mut c = std::process::Command::new(&exe);
+    c.arg(dir);
+    match spawn_detached(&mut c) {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(740) => shell_open(&exe, dir),
+        Err(e) => Err(format!("启动 VS Code 失败: {e}")),
+    }
+}
+
+/// 在 VS Code 中打开指定目录（项目工作空间 / 服务工作目录）。
+/// 启动过程可能阻塞（UAC 授权等待），放后台线程避免卡住界面。
+#[tauri::command]
+async fn open_vscode(dir: String) -> Result<(), String> {
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        return Err("未绑定工作空间，请先在设置中配置工作目录".into());
+    }
+    let path = PathBuf::from(&dir);
+    if !path.is_dir() {
+        return Err(format!("工作目录不存在: {}", path.display()));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            launch_vscode(&dir)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .args(["-a", "Visual Studio Code", &dir])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("启动 VS Code 失败: {e}"))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            std::process::Command::new("code")
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("启动 VS Code 失败（请确认已安装 code 命令）: {e}"))
+        }
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 /// 检查更新：GitHub Releases 最新版本与当前比较（项目已开源免 Token；
@@ -2560,5 +2722,18 @@ mod tests {
         assert!(ov.projects.iter().any(|p| p.id == "app1"));
         assert_eq!(ov.services.len(), 1, "只有 demo 项目的服务产生服务行");
         assert_eq!(ov.services[0].proj_id, "demo");
+    }
+
+    /// VS Code 定位：跳过不存在的候选，命中第一个真实文件
+    #[test]
+    fn first_existing_picks_real_file() {
+        let dir = std::env::temp_dir().join(format!("sp-vscode-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let real = dir.join("Code.exe");
+        std::fs::write(&real, b"x").unwrap();
+        assert_eq!(first_existing(&[dir.join("missing.exe"), real.clone()]), Some(real));
+        assert_eq!(first_existing(&[dir.join("missing.exe")]), None);
+        assert_eq!(first_existing(&[]), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

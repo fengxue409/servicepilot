@@ -94,6 +94,7 @@ export function installMock() {
           case "app_version": return "1.0.18-dev";
           case "repo_url": return "https://github.com/fengxue409/servicepilot";
           case "open_repo_url": return null;
+          case "open_vscode": return null;
           case "read_log": {
             const off = args.offset ?? 0;
             const lines = SAMPLE_LINES.slice(off % SAMPLE_LINES.length, (off % SAMPLE_LINES.length) + 6);

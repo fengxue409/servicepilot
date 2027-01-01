@@ -9,6 +9,10 @@
         <a-button size="small" @click="openProxyTab(tab.pid)"
                   title="在标签页中打开项目反向代理：本地端口监听、前缀匹配转发与兜底直通">⇄ 反向代理</a-button>
         <a-button size="small" @click="openTerm" title="在项目工作空间目录打开终端"><SpIcon name="terminal" :size="12" /> 项目终端</a-button>
+        <a-button size="small" :disabled="!proj?.workdir" @click="openVscode(proj?.workdir)"
+                  :title="proj?.workdir ? `在 VS Code 中打开项目工作空间：${proj.workdir}` : '未绑定工作空间，请先编辑项目配置工作目录'">
+          <SpIcon name="code" :size="12" /> VSCode
+        </a-button>
 
         <!-- 服务状态条：一眼总览运行情况，点击直达服务页 -->
         <div v-if="svcCards.length" class="ph-status-strip">
@@ -189,7 +193,7 @@ import { computed, inject, onMounted, onUnmounted, reactive, ref, watch } from "
 import { invoke } from "../lib/ipc.js";
 import SpIcon from "./SpIcon.vue";
 import {
-  store, modals, openCtxMenu, toast, confirmBox, doAction, refresh,
+  store, modals, openCtxMenu, toast, confirmBox, doAction, refresh, openVscode,
   stateText, stateClsOf, rowBusy, loadPhSvcTail, makeLogBuf, commitLog, openServiceTab, openProxyTab,
 } from "../stores/store.js";
 import { clearLogView } from "../lib/logbuffer.js";

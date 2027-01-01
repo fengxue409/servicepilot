@@ -19,6 +19,10 @@
             <SpIcon v-if="!btnBusy('restart')" name="refresh" :size="12" />
             {{ btnBusy("restart") ? btnBusy("restart").label + "中…" : "重启" }}
           </a-button>
+          <a-button size="small" :disabled="!vscodeDir" @click="openVscode(vscodeDir)"
+                    :title="vscodeDir ? `在 VS Code 中打开服务目录：${vscodeDir}` : '服务与项目均未配置工作目录'">
+            <SpIcon name="code" :size="12" /> VSCode
+          </a-button>
           <a-button size="small" title="编辑 (Ctrl+Alt+E)" @click="editServiceFlow(tab.key)">编辑</a-button>
           <a-button size="small" title="克隆为副本（命令/目录/环境/端口/依赖全保留）(Ctrl+Alt+C)"
                     @click="cloneServiceFlow(tab.key)">克隆</a-button>
@@ -51,7 +55,7 @@
 import { computed, ref, watch } from "vue";
 import {
   store, doAction, editServiceFlow, cloneServiceFlow, deleteServiceFlow,
-  stateText, stateClsOf, rowBusy, adjustLogFont, clampLogFont, commitLog,
+  stateText, stateClsOf, rowBusy, adjustLogFont, clampLogFont, commitLog, openVscode,
 } from "../stores/store.js";
 import { clearLogView } from "../lib/logbuffer.js";
 import { fmtUptime, isStartCmd } from "../lib/format.js";
@@ -63,6 +67,13 @@ const props = defineProps({ tab: { type: Object, required: true } });
 const row = computed(() => store.rows.find((r) => `${r.proj_id}/${r.id}` === props.tab.key) || null);
 const busy = computed(() => rowBusy(row.value));
 const running = computed(() => row.value?.state === "running");
+// VSCode 打开目录：优先服务工作目录，未配置则回退所属项目工作空间
+const vscodeDir = computed(() => {
+  const own = (row.value?.workdir || "").trim();
+  if (own) return own;
+  const proj = store.projects.find((p) => p.id === row.value?.proj_id);
+  return (proj?.workdir || "").trim();
+});
 
 const meta = computed(() => {
   const m = [];
